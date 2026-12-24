@@ -69,7 +69,7 @@ You are choosing four numbers (**px0, py0, px1, py1**) so that when each channel
 - **x_offset** = px0 / f² + px1  
 - **y_offset** = py0 / f² + py1  
 
-the contours line up across frequency. The middle panel shows the current contours with these offsets applied; you adjust P0 and P1 until the alignment looks good, then **Commit** to save that row to the CSV. The CSV is the gold standard: the plots and the timeline read from it, and header updates write from it.
+the contours line up across frequency. These coefficients are the apparent solar offsets, the same convention as the pipeline fit. The middle panel subtracts that offset from the contours; you adjust P0 and P1 until the alignment looks good, then **Commit** to save that row to the CSV. The CSV is the gold standard: the plots and the timeline read from it, and header updates write from it.
 
 ### Layout
 
@@ -80,7 +80,7 @@ Three columns: controls left, plots middle, files + fit history right.
 - **Settings** (left): Contour value (slider 0–1e6) and power-index (slider −1–1), each with an exact-entry field; Draw Sun, channel range, channel cadence.
 - **Contour** (middle): Multi-channel contours with the current px0, py0, px1, py1 applied. A dashed circle marks the solar disk at 1 R⊙ = 960 arcsec (if “Draw Sun R⊙” is on).
 - **Timeline** (middle, below Contour): One clickable block per file ordered by the observation time read from each file's `DATE-OBS` header (filename timestamp as fallback). Green = committed to the CSV, hollow = pending, cyan ring = current file. Click a block to switch files.
-- **Files** (right): Data file list, data folder (“Select data folder” re-reads every file header for the timeline), and output CSV path with **Select .csv** (in-app server file browser; the chosen table becomes the working file).
+- **Files** (right): Data file list, data folder (changing the folder text and leaving the field, or pressing Enter, switches the data directory and re-reads every file header), and output CSV path with **Select .csv** (in-app server file browser; the chosen table becomes the working file).
 - **Fit series** (right, below Files): Four rows plotting **p0x, p0y, p1x, p1y** against observation time — green dots/line for committed CSV rows, a cyan dot for the current working values, and orange triangles for any px0/py0/px1/py1 found in the HDF file headers (checked on every folder load). The **Interpolate** switch at the bottom snaps the working values to the committed series (linear, last, or spline) whenever a frame without its own commit loads.
 
 ### Param sources
@@ -133,11 +133,11 @@ Time,px0,px1,py0,py1
 ```
 
 - **Time**: UTC timestamp derived from the data filename (no “Z” suffix).  
-- **px0, px1, py0, py1**: Scientific-notation values. Use them in your pipeline with **x_offset = px0/f² + px1**, **y_offset = py0/f² + py1** per channel frequency *f*.
+- **px0, px1, py0, py1**: Scientific-notation values. They are the apparent solar offsets, **x = px0/f² + px1**, **y = py0/f² + py1**. The display and the pipeline correction subtract that offset.
 
 ### Tips
 
-- **Select .csv** switches the working table: the timeline, fit-series plots, and header updates all follow the newly loaded file.
+- **Select .csv** switches the working table and loads every valid row: the timeline, fit-series plots, current-frame coefficients, and header updates all follow the newly loaded file. Rows need a time plus finite px0 and py0 (`time`, `px0_smooth`, and `py0_smooth` are accepted). Blank or non-finite rows are skipped.
 - If contours are missing or wrong, adjust **Contour value** and **Power-index** (and channel range/cadence) in Settings; changes apply after you blur the fields or change focus.  
 - **Commit** uses the *current* data file’s timestamp. Use **‹** / **›** to select the correct file before committing.
 

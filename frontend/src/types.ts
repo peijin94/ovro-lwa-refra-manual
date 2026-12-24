@@ -3,6 +3,8 @@ export type ChannelMeta = {
   index: number
   /** Channel center frequency in Hz */
   freqHz: number
+  /** max(image) / RMS of the upper-right 10% corner, or null if undefined */
+  snr?: number | null
 }
 
 export type ChannelContourPoint = {

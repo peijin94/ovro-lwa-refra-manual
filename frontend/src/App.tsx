@@ -5,6 +5,7 @@ import {
   fetchCommittedTimes,
   fetchDataFiles,
   fetchDataRoot,
+  fetchChannelList,
   fetchFileTimes,
   fetchMultiChannelData,
   fetchOutputFile,
@@ -16,7 +17,7 @@ import {
   updateHeader,
 } from './api'
 import type { FileTimeInfo, ParamSeriesRow } from './api'
-import type { ChannelRange, MultiChannelData, Params } from './types'
+import type { ChannelMeta, ChannelRange, MultiChannelData, Params } from './types'
 import { interpolateSeries } from './interp'
 import type { InterpMethod } from './interp'
 import { epochFromCsvTime, epochFromFilename } from './time'
@@ -62,6 +63,7 @@ function App() {
   const [paramSeries, setParamSeries] = useState<ParamSeriesRow[]>([])
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [dataRoot, setDataRoot] = useState<string>('')
+  const [appliedDataRoot, setAppliedDataRoot] = useState<string>('')
   const [outputFile, setOutputFileState] = useState<string>('')
   const [csvBrowserOpen, setCsvBrowserOpen] = useState(false)
   const [autoRunning, setAutoRunning] = useState(false)
@@ -74,6 +76,9 @@ function App() {
   const [channelRange, setChannelRange] = useState<ChannelRange>(DEFAULT_CHANNEL_RANGE)
   const [channelCadence, setChannelCadence] = useState<number>(DEFAULT_CHANNEL_CADENCE)
   const [drawSun, setDrawSun] = useState<boolean>(true)
+  const [snrFilter, setSnrFilter] = useState<boolean>(true)
+  const [channelCatalog, setChannelCatalog] = useState<ChannelMeta[]>([])
+  const [catalogFile, setCatalogFile] = useState<string | null>(null)
 
   const currentIndex = selectedFile ? availableFiles.indexOf(selectedFile) : -1
   const hasPrevFile = currentIndex > 0
@@ -104,6 +109,7 @@ function App() {
         ])
         if (cancelled) return
         setDataRoot(root)
+        setAppliedDataRoot(root)
         setOutputFileState(outfile)
         setAvailableFiles(files)
         setFileTimes(times)
@@ -123,26 +129,66 @@ function App() {
     }
   }, [])
 
-  // Whenever the selected file changes, load its contour data.
+  // Load channel metadata for the current file, then reset the channel range.
   useEffect(() => {
     if (!selectedFile) {
+      setChannelCatalog([])
+      setCatalogFile(null)
+      setData(null)
       return
     }
 
     let cancelled = false
+    setCatalogFile(null)
+    setData(null)
     ;(async () => {
       try {
-        const result = await fetchMultiChannelData(selectedFile, contourValue, valuePowerIndex)
+        const channels = await fetchChannelList(selectedFile)
         if (cancelled) return
-        setData(result)
-        if (result.channels.length > 0) {
-          const n = result.channels.length
-          const startIdx = Math.floor(0.2 * n)
+        setChannelCatalog(channels)
+        setCatalogFile(selectedFile)
+        if (channels.length > 0) {
           setChannelRange({
-            start: startIdx,
-            end: result.channels.length - 1,
+            start: Math.floor(0.2 * channels.length),
+            end: channels.length - 1,
           })
         }
+      } catch {
+        if (cancelled) return
+        window.alert('Failed to load channel list for this file.')
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [selectedFile])
+
+  // Request contours only for the channels currently selected by range, cadence, and SNR.
+  useEffect(() => {
+    if (!selectedFile || catalogFile !== selectedFile) {
+      return
+    }
+
+    const inRange = channelCatalog.filter((ch) => {
+      if (ch.index < channelRange.start || ch.index > channelRange.end) return false
+      if (!snrFilter) return true
+      return typeof ch.snr === 'number' && Number.isFinite(ch.snr) && ch.snr > 10
+    })
+    const selected = inRange.filter((_, idx) => idx % Math.max(1, channelCadence) === 0)
+    const indices = selected.map((ch) => ch.index)
+
+    let cancelled = false
+    ;(async () => {
+      try {
+        const result = await fetchMultiChannelData(
+          selectedFile,
+          contourValue,
+          valuePowerIndex,
+          indices,
+        )
+        if (cancelled) return
+        setData(result)
       } catch {
         if (cancelled) return
         window.alert('Failed to load contour data for this file.')
@@ -152,7 +198,34 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [selectedFile, contourValue, valuePowerIndex])
+  }, [
+    selectedFile,
+    catalogFile,
+    channelCatalog,
+    contourValue,
+    valuePowerIndex,
+    channelRange,
+    channelCadence,
+    snrFilter,
+  ])
+
+  // When a CSV row exists for the current file, load those coefficients into
+  // the working controls so the contours follow the selected table.
+  useEffect(() => {
+    if (!selectedFile || paramSeries.length === 0) return
+    const entry = fileTimes.find((e) => e.name === selectedFile)
+    let epoch: number | null = null
+    if (entry?.time) {
+      epoch = epochFromCsvTime(entry.time)
+    }
+    if (epoch === null) {
+      epoch = epochFromFilename(selectedFile)
+    }
+    if (epoch === null) return
+    const row = paramSeries.find((item) => epochFromCsvTime(item.Time) === epoch)
+    if (!row) return
+    setParams({ px0: row.px0, py0: row.py0, px1: row.px1, py1: row.py1 })
+  }, [selectedFile, paramSeries, fileTimes])
 
   // When interpolation is on, snap the working params to the interpolated
   // committed series whenever a frame without its own commit loads.
@@ -213,7 +286,15 @@ function App() {
     try {
       const updated = await setOutputFile(path)
       setOutputFileState(updated)
-      await refreshCommitState()
+      const [committed, series] = await Promise.all([
+        fetchCommittedTimes(),
+        fetchParamSeries(),
+      ])
+      setCommittedTimes(committed)
+      setParamSeries(series)
+      if (series.length === 0) {
+        window.alert('Selected CSV has no valid px0/py0 points to load.')
+      }
     } catch {
       window.alert('Failed to use selected CSV file.')
     }
@@ -300,10 +381,11 @@ function App() {
 
   const handleApplyDataRoot = async () => {
     const next = dataRoot.trim()
-    if (!next) return
+    if (!next || next === appliedDataRoot) return
     try {
       const updatedRoot = await setDataRootApi(next)
       setDataRoot(updatedRoot)
+      setAppliedDataRoot(updatedRoot)
       const [files, times] = await Promise.all([
         fetchDataFiles(),
         fetchFileTimes().catch((): FileTimeInfo[] => []),
@@ -389,9 +471,11 @@ function App() {
             onChangeChannelRange={setChannelRange}
             channelCadence={channelCadence}
             onChangeChannelCadence={setChannelCadence}
-            maxChannelIndex={contourData.channels.length - 1}
+            maxChannelIndex={Math.max(0, channelCatalog.length - 1)}
             drawSun={drawSun}
             onChangeDrawSun={setDrawSun}
+            snrFilter={snrFilter}
+            onChangeSnrFilter={setSnrFilter}
           />
         </div>
         <div className="col-mid">
@@ -401,6 +485,7 @@ function App() {
             channelRange={channelRange}
             channelCadence={channelCadence}
             drawSun={drawSun}
+            snrFilter={snrFilter}
           />
           <TimelinePanel
             fileTimes={fileTimes}

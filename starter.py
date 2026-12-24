@@ -110,6 +110,29 @@ def _load_image_cube_from_hdf5(hdf5_path: Path) -> Tuple[np.ndarray, np.ndarray,
   return freqs_hz, cube, x_coords, y_coords
 
 
+def _channel_snr(image: np.ndarray) -> float | None:
+  """SNR = max(image) / RMS of the upper-right 10% corner.
+
+  Image row index increases with sky y, and the contour plot puts larger y
+  at the top, so the upper-right corner is the last 10% of rows and columns.
+  Returns None when the peak or corner RMS is not a positive finite number.
+  """
+  if image.ndim != 2 or image.size == 0:
+    return None
+  ny, nx = image.shape
+  n_y = max(1, int(np.ceil(0.10 * ny)))
+  n_x = max(1, int(np.ceil(0.10 * nx)))
+  corner = np.asarray(image[ny - n_y :, nx - n_x :], dtype=float)
+  finite = corner[np.isfinite(corner)]
+  if finite.size == 0 or not np.isfinite(image).any():
+    return None
+  peak = float(np.nanmax(image))
+  rms = float(np.sqrt(np.mean(np.square(finite))))
+  if not np.isfinite(peak) or not np.isfinite(rms) or rms <= 0.0:
+    return None
+  return peak / rms
+
+
 def _build_multi_channel_contours(
     freqs_hz: np.ndarray,
     data: np.ndarray,
@@ -118,9 +141,13 @@ def _build_multi_channel_contours(
     base_contour_value: float,
     value_power_index: float,
     max_channels: int | None = None,
+    channel_indices: List[int] | None = None,
 ) -> Dict[str, Any]:
   """
   Build the MultiChannelData dict expected by the frontend.
+
+  When ``channel_indices`` is given, contours are computed only for those
+  channels. Channel metadata is still limited to the returned channels.
   """
   # data shape: (channel, y, x)
   if data.ndim != 3:
@@ -130,7 +157,18 @@ def _build_multi_channel_contours(
 
   freqs_arr = np.asarray(freqs_hz, dtype=float).reshape(-1)
 
-  n_use = n_ch if max_channels is None else min(n_ch, max_channels)
+  if channel_indices is None:
+    n_use = n_ch if max_channels is None else min(n_ch, max_channels)
+    indices = list(range(n_use))
+  else:
+    indices = []
+    seen = set()
+    for ch_idx in channel_indices:
+      if ch_idx < 0 or ch_idx >= n_ch:
+        raise ValueError(f"Channel index out of range: {ch_idx}")
+      if ch_idx not in seen:
+        indices.append(ch_idx)
+        seen.add(ch_idx)
 
   # Reference frequency for scaling contour value.
   freq0 = float(freqs_arr[0]) if freqs_arr.size > 0 else 1.0
@@ -138,7 +176,7 @@ def _build_multi_channel_contours(
   channels: List[Dict[str, Any]] = []
   contours: List[Dict[str, Any]] = []
 
-  for ch_idx in range(n_use):
+  for ch_idx in indices:
     chan_id = f"ch{ch_idx:04d}"
     channels.append(
       {
@@ -149,6 +187,7 @@ def _build_multi_channel_contours(
     )
 
     image = data[ch_idx, :, :]
+    channels[-1]["snr"] = _channel_snr(image)
 
     # skimage.measure.find_contours uses (row, col) ~= (y, x)
     # Per-channel contour level:
@@ -259,6 +298,94 @@ def _normalize_time(t: str) -> str:
   return (t or "").strip().rstrip("Z")
 
 
+def _csv_time(row: Dict[str, str]) -> str | None:
+  """Return a second-resolution UTC time from a CSV row, or None."""
+  for key in ("Time", "time", "DATE-OBS"):
+    raw = (row.get(key) or "").strip()
+    if not raw:
+      continue
+    text = raw.rstrip("Z")
+    match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", text)
+    if match:
+      return match.group(1)
+    match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{6})", text)
+    if match:
+      try:
+        return datetime.strptime(match.group(1), "%Y-%m-%dT%H%M%S").strftime("%Y-%m-%dT%H:%M:%S")
+      except ValueError:
+        continue
+  return None
+
+
+def _finite_csv_value(row: Dict[str, str], keys: Tuple[str, ...], default: float | None = None) -> float | None:
+  """Read the first present column among keys. Missing columns use default."""
+  present = [key for key in keys if key in row]
+  if not present:
+    return default
+  raw = row.get(present[0])
+  if raw is None or str(raw).strip() == "":
+    return None
+  try:
+    value = float(raw)
+  except (TypeError, ValueError):
+    return None
+  if not np.isfinite(value):
+    return None
+  return value
+
+
+def _valid_csv_params(row: Dict[str, str]) -> Dict[str, Any] | None:
+  """
+  Parse one CSV row into Time/px0/px1/py0/py1 when the values are valid.
+
+  Accepts the manual table columns and the smooth-curve aliases used for this
+  event: time, px0_smooth, py0_smooth. px1 and py1 default to 0 when those
+  columns are absent. Rows with a blank or non-finite coefficient are skipped.
+  """
+  timestamp = _csv_time(row)
+  if timestamp is None:
+    return None
+  px0 = _finite_csv_value(row, ("px0", "px0_smooth"))
+  py0 = _finite_csv_value(row, ("py0", "py0_smooth"))
+  px1 = _finite_csv_value(row, ("px1",), default=0.0)
+  py1 = _finite_csv_value(row, ("py1",), default=0.0)
+  if px0 is None or py0 is None or px1 is None or py1 is None:
+    return None
+  return {"Time": timestamp, "px0": px0, "px1": px1, "py0": py0, "py1": py1}
+
+
+def _valid_csv_rows() -> List[Dict[str, Any]]:
+  """Valid parameter rows from the current outfile, in file order."""
+  outfile = _resolve_outfile(OUTFILE_PATH)
+  if not outfile.exists():
+    return []
+  rows: List[Dict[str, Any]] = []
+  with outfile.open("r", newline="") as f:
+    for row in csv.DictReader(f):
+      parsed = _valid_csv_params(row)
+      if parsed is not None:
+        rows.append(parsed)
+  return rows
+
+
+def _csv_write_keys(fieldnames: List[str] | None) -> Dict[str, str]:
+  """Column names used when writing params back into an existing CSV."""
+  names = list(fieldnames or [])
+  def pick(primary: str, alias: str) -> str:
+    if primary in names:
+      return primary
+    if alias in names:
+      return alias
+    return primary
+  return {
+    "Time": "Time" if "Time" in names or "time" not in names else "time",
+    "px0": pick("px0", "px0_smooth"),
+    "py0": pick("py0", "py0_smooth"),
+    "px1": "px1",
+    "py1": "py1",
+  }
+
+
 def _commit_params_record(timestamp: str, px0: float, py0: float, px1: float, py1: float) -> None:
   """
   Write or update a parameter record in the CSV outfile.
@@ -266,17 +393,17 @@ def _commit_params_record(timestamp: str, px0: float, py0: float, px1: float, py
   """
   global OUTFILE_PATH
   outfile = _resolve_outfile(OUTFILE_PATH)
-  fieldnames = ["Time", "px0", "px1", "py0", "py1"]
-  new_row = {
-    "Time": timestamp,
+  target_norm = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
+  values = {
     "px0": f"{px0:.16e}",
     "px1": f"{px1:.16e}",
     "py0": f"{py0:.16e}",
     "py1": f"{py1:.16e}",
   }
-  target_norm = _normalize_time(timestamp)
 
-  if not outfile.exists():
+  if not outfile.exists() or outfile.stat().st_size == 0:
+    fieldnames = ["Time", "px0", "px1", "py0", "py1"]
+    new_row = {"Time": target_norm, **values}
     with outfile.open("w", newline="") as f:
       writer = csv.DictWriter(f, fieldnames=fieldnames)
       writer.writeheader()
@@ -284,24 +411,44 @@ def _commit_params_record(timestamp: str, px0: float, py0: float, px1: float, py
     OUTFILE_PATH = outfile
     return
 
-  rows: List[Dict[str, str]] = []
-  updated = False
   with outfile.open("r", newline="") as f:
     reader = csv.DictReader(f)
-    for row in reader:
-      if _normalize_time(row.get("Time", "")) == target_norm:
-        if not updated:
-          rows.append(new_row)
-          updated = True
-        # skip duplicate rows with same time
-      else:
-        rows.append(row)
+    fieldnames = list(reader.fieldnames or ["Time", "px0", "px1", "py0", "py1"])
+    existing = list(reader)
+
+  keys = _csv_write_keys(fieldnames)
+  for key in keys.values():
+    if key not in fieldnames:
+      fieldnames.append(key)
+
+  rows: List[Dict[str, str]] = []
+  updated = False
+  for row in existing:
+    if _csv_time(row) == target_norm:
+      if not updated:
+        updated_row = dict(row)
+        updated_row[keys["Time"]] = target_norm
+        updated_row[keys["px0"]] = values["px0"]
+        updated_row[keys["px1"]] = values["px1"]
+        updated_row[keys["py0"]] = values["py0"]
+        updated_row[keys["py1"]] = values["py1"]
+        rows.append(updated_row)
+        updated = True
+      # skip duplicate rows with same time
+    else:
+      rows.append(row)
 
   if not updated:
+    new_row = {name: "" for name in fieldnames}
+    new_row[keys["Time"]] = target_norm
+    new_row[keys["px0"]] = values["px0"]
+    new_row[keys["px1"]] = values["px1"]
+    new_row[keys["py0"]] = values["py0"]
+    new_row[keys["py1"]] = values["py1"]
     rows.append(new_row)
 
   with outfile.open("w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames)
+    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
 
@@ -383,22 +530,17 @@ def load_params(req: OutputFileRequest) -> Dict[str, Any]:
     return {"found": False}
 
   target_ts = _timestamp_from_filename(req.path)
-  target_norm = _normalize_time(target_ts)
+  target_norm = _csv_time({"Time": target_ts}) or _normalize_time(target_ts)
 
   latest_match: Dict[str, float] | None = None
-  with outfile.open("r", newline="") as f:
-    reader = csv.DictReader(f)
-    for row in reader:
-      if _normalize_time(row.get("Time", "")) == target_norm:
-        try:
-          latest_match = {
-            "px0": float(row["px0"]),
-            "py0": float(row["py0"]),
-            "px1": float(row["px1"]),
-            "py1": float(row["py1"]),
-          }
-        except (KeyError, ValueError):
-          continue
+  for row in _valid_csv_rows():
+    if row["Time"] == target_norm:
+      latest_match = {
+        "px0": float(row["px0"]),
+        "py0": float(row["py0"]),
+        "px1": float(row["px1"]),
+        "py1": float(row["py1"]),
+      }
 
   if latest_match is None:
     return {"found": False}
@@ -427,13 +569,7 @@ def committed_times() -> Dict[str, Any]:
   outfile = _resolve_outfile(OUTFILE_PATH)
   if not outfile.exists():
     return {"times": []}
-  times: List[str] = []
-  with outfile.open("r", newline="") as f:
-    reader = csv.DictReader(f)
-    for row in reader:
-      t = (row.get("Time") or "").strip()
-      if t:
-        times.append(t)
+  times = [row["Time"] for row in _valid_csv_rows()]
   return {"times": times}
 
 
@@ -534,23 +670,7 @@ def param_series() -> Dict[str, Any]:
   outfile = _resolve_outfile(OUTFILE_PATH)
   if not outfile.exists():
     return {"rows": []}
-  rows: List[Dict[str, Any]] = []
-  with outfile.open("r", newline="") as f:
-    reader = csv.DictReader(f)
-    for row in reader:
-      try:
-        rows.append(
-          {
-            "Time": (row.get("Time") or "").strip(),
-            "px0": float(row["px0"]),
-            "px1": float(row["px1"]),
-            "py0": float(row["py0"]),
-            "py1": float(row["py1"]),
-          }
-        )
-      except (KeyError, TypeError, ValueError):
-        continue
-  return {"rows": rows}
+  return {"rows": _valid_csv_rows()}
 
 
 class UpdateHeaderRequest(BaseModel):
@@ -581,12 +701,13 @@ def _read_csv_rows() -> List[Dict[str, str]]:
     return list(csv.DictReader(f))
 
 
-def _lookup_csv_row(timestamp: str) -> Dict[str, str] | None:
-  target = _normalize_time(timestamp)
-  for row in _read_csv_rows():
-    if _normalize_time(row.get("Time", "")) == target:
-      return row
-  return None
+def _lookup_csv_row(timestamp: str) -> Dict[str, Any] | None:
+  target = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
+  latest: Dict[str, Any] | None = None
+  for row in _valid_csv_rows():
+    if row["Time"] == target:
+      latest = row
+  return latest
 
 
 def _write_params_to_header(hdf5_path: Path, px0: float, py0: float, px1: float, py1: float) -> None:
@@ -623,8 +744,8 @@ def update_header(req: UpdateHeaderRequest) -> Dict[str, Any]:
 @app.post("/api/update-all-headers")
 def update_all_headers() -> Dict[str, Any]:
   """Write every CSV-committed row into its matching file header."""
-  rows = _read_csv_rows()
-  table = {_normalize_time(r.get("Time", "")): r for r in rows if r.get("Time")}
+  rows = _valid_csv_rows()
+  table = {r["Time"]: r for r in rows}
   if not DATA_DIR.is_dir():
     return {"updated": [], "skipped": []}
   exts = {".hdf", ".hdf5", ".h5"}
@@ -640,7 +761,7 @@ def update_all_headers() -> Dict[str, Any]:
       traceback.print_exc()
     if timestamp is None:
       timestamp = _time_from_filename_only(path.name)
-    row = table.get(_normalize_time(timestamp or ""))
+    row = table.get(_csv_time({"Time": timestamp or ""}) or "")
     if row is None:
       skipped.append(path.name)
       continue
@@ -699,14 +820,19 @@ def _nan_to_none(v: Any) -> float | None:
 def uncommit(req: UpdateHeaderRequest) -> Dict[str, Any]:
   """Remove the committed CSV row for one file (un-commit)."""
   timestamp = _timestamp_from_filename(req.filename)
-  target = _normalize_time(timestamp)
-  rows = _read_csv_rows()
-  kept = [r for r in rows if _normalize_time(r.get("Time", "")) != target]
+  target = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
+  outfile = _resolve_outfile(OUTFILE_PATH)
+  if not outfile.exists():
+    raise HTTPException(status_code=404, detail=f"No committed row for {timestamp}.")
+  with outfile.open("r", newline="") as f:
+    reader = csv.DictReader(f)
+    fieldnames = list(reader.fieldnames or ["Time", "px0", "px1", "py0", "py1"])
+    rows = list(reader)
+  kept = [r for r in rows if _csv_time(r) != target]
   if len(kept) == len(rows):
     raise HTTPException(status_code=404, detail=f"No committed row for {timestamp}.")
-  outfile = _resolve_outfile(OUTFILE_PATH)
   with outfile.open("w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["Time", "px0", "px1", "py0", "py1"])
+    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(kept)
   return {"ok": True, "time": timestamp}
@@ -744,6 +870,10 @@ def get_contours(
       ge=1,
       description="Maximum number of channels to include (starting from 0)",
     ),
+    channels: str | None = Query(
+      None,
+      description="Comma-separated channel indices. When set, contours are computed only for these channels.",
+    ),
 ) -> Dict[str, Any]:
   """
   Generate multi-channel contour data from an HDF5-compressed observation.
@@ -761,6 +891,13 @@ def get_contours(
   if not inside or not hdf5_path.is_file():
     raise HTTPException(status_code=404, detail=f"HDF5 file not found: {filename}")
 
+  channel_indices: List[int] | None = None
+  if channels is not None:
+    try:
+      channel_indices = [int(part) for part in channels.split(",") if part.strip() != ""]
+    except ValueError as exc:
+      raise HTTPException(status_code=400, detail=f"Invalid channels list: {channels}") from exc
+
   try:
     freqs_hz, data, x_coords, y_coords = _load_image_cube_from_hdf5(hdf5_path)
     payload = _build_multi_channel_contours(
@@ -770,7 +907,8 @@ def get_contours(
       y_coords,
       base_contour_value=contour_value,
       value_power_index=value_power_index,
-      max_channels=max_channels,
+      max_channels=None if channel_indices is not None else max_channels,
+      channel_indices=channel_indices,
     )
   except Exception as exc:  # pragma: no cover - error path
     # Log full traceback to help with debugging in development.
@@ -778,6 +916,41 @@ def get_contours(
     raise HTTPException(status_code=500, detail=str(exc)) from exc
 
   return payload
+
+
+@app.get("/api/channel-list")
+def get_channel_list(
+    filename: str = Query(..., description="HDF5 file name under the data/ directory"),
+) -> Dict[str, Any]:
+  """Return channel metadata and SNR without computing contours."""
+  requested = Path(filename)
+  if requested.is_absolute() or ".." in requested.parts:
+    raise HTTPException(status_code=400, detail=f"Invalid filename: {filename}")
+  hdf5_path = (DATA_DIR / requested).resolve()
+  try:
+    inside = hdf5_path.is_relative_to(DATA_DIR.resolve())
+  except AttributeError:  # Python < 3.9
+    inside = str(hdf5_path).startswith(str(DATA_DIR.resolve()))
+  if not inside or not hdf5_path.is_file():
+    raise HTTPException(status_code=404, detail=f"HDF5 file not found: {filename}")
+
+  try:
+    freqs_hz, data, _x_coords, _y_coords = _load_image_cube_from_hdf5(hdf5_path)
+  except Exception as exc:
+    traceback.print_exc()
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+  channels: List[Dict[str, Any]] = []
+  for ch_idx, freq_hz in enumerate(np.asarray(freqs_hz, dtype=float).reshape(-1)):
+    channels.append(
+      {
+        "id": f"ch{ch_idx:04d}",
+        "index": ch_idx,
+        "freqHz": float(freq_hz),
+        "snr": _channel_snr(data[ch_idx]),
+      }
+    )
+  return {"channels": channels}
 
 
 # Serve the built frontend (Vite `npm run build`) from `/`. Registered last

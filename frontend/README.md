@@ -49,8 +49,8 @@ frequency-dependent offsets:
 - `x_offset = px0 * (1 / freqHz^2) + px1`
 - `y_offset = py0 * (1 / freqHz^2) + py1`
 
-Every contour point \((x, y)\) is shifted to \((x + x_\text{offset},
-y + y_\text{offset})\) before rendering with D3. Moving P0 and P1 smoothly
+Every contour point \((x, y)\) is shifted to \((x - x_\text{offset},
+y - y_\text{offset})\) before rendering with D3, undoing the apparent refraction offset. Moving P0 and P1 smoothly
 updates all contours in the visible channel range so you can visually align
 structures across frequency.*** End Patch```} />
 # React + TypeScript + Vite

@@ -9,15 +9,27 @@ import type {
 
 const BASE_URL = '/api'
 
+export async function fetchChannelList(filename: string): Promise<MultiChannelData['channels']> {
+  const params = new URLSearchParams({ filename })
+  const response = await fetch(`${BASE_URL}/channel-list?${params.toString()}`)
+  if (!response.ok) {
+    throw new Error(`Failed to load channel list: ${response.status} ${response.statusText}`)
+  }
+  const json = (await response.json()) as { channels: MultiChannelData['channels'] }
+  return json.channels
+}
+
 export async function fetchMultiChannelData(
   filename: string,
   contourValue: number,
   valuePowerIndex: number,
+  channelIndices: number[],
 ): Promise<MultiChannelData> {
   const params = new URLSearchParams({
     filename,
     contour_value: String(contourValue),
     value_power_index: String(valuePowerIndex),
+    channels: channelIndices.join(','),
   })
   const response = await fetch(`${BASE_URL}/contours?${params.toString()}`)
   if (!response.ok) {

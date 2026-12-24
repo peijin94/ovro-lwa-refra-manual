@@ -45,6 +45,13 @@ export function FilePanel({
             rows={2}
             value={dataRoot}
             onChange={(e) => onChangeDataRootValue(e.target.value)}
+            onBlur={() => onApplyDataRoot()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                onApplyDataRoot()
+              }
+            }}
           />
           <div className="csv-button-row">
             <button type="button" className="load-data-button" onClick={onApplyDataRoot}>

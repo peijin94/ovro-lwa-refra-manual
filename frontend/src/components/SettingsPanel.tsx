@@ -13,6 +13,8 @@ type SettingsPanelProps = {
   maxChannelIndex: number
   drawSun: boolean
   onChangeDrawSun: (value: boolean) => void
+  snrFilter: boolean
+  onChangeSnrFilter: (value: boolean) => void
 }
 
 const CONTOUR_MIN = 0
@@ -38,6 +40,8 @@ export function SettingsPanel({
   maxChannelIndex,
   drawSun,
   onChangeDrawSun,
+  snrFilter,
+  onChangeSnrFilter,
 }: SettingsPanelProps) {
   const [localContourValue, setLocalContourValue] = useState<number>(contourValue)
   const [localPowerIndex, setLocalPowerIndex] = useState<number>(valuePowerIndex)
@@ -133,6 +137,18 @@ export function SettingsPanel({
               className="control-checkbox"
             />
             Draw Sun R⊙
+          </label>
+        </div>
+        <div className="control-field">
+          <label htmlFor="snr-filter" title="Keep channels with max(image) / RMS(upper-right 10% corner) > 10">
+            <input
+              id="snr-filter"
+              type="checkbox"
+              checked={snrFilter}
+              onChange={(e) => onChangeSnrFilter(e.target.checked)}
+              className="control-checkbox"
+            />
+            SNR &gt; 10
           </label>
         </div>
         <div className="control-field">

@@ -8,6 +8,7 @@ type ContourPanelProps = {
   channelRange: ChannelRange
   channelCadence: number
   drawSun: boolean
+  snrFilter: boolean
 }
 
 function jetColor(t: number): string {
@@ -26,15 +27,18 @@ export function ContourPanel({
   channelRange,
   channelCadence,
   drawSun,
+  snrFilter,
 }: ContourPanelProps) {
   const svgRef = useRef<SVGSVGElement | null>(null)
 
   const selectedContours = useMemo(() => {
     const { px0, py0, px1, py1 } = params
 
-    const channelsInRange = data.channels.filter(
-      (ch) => ch.index >= channelRange.start && ch.index <= channelRange.end,
-    )
+    const channelsInRange = data.channels.filter((ch) => {
+      if (ch.index < channelRange.start || ch.index > channelRange.end) return false
+      if (!snrFilter) return true
+      return typeof ch.snr === 'number' && Number.isFinite(ch.snr) && ch.snr > 10
+    })
 
     const sampledChannels = channelsInRange.filter((_, idx) => idx % Math.max(1, channelCadence) === 0)
 
@@ -49,13 +53,16 @@ export function ContourPanel({
       const contoursForChannel = data.contours.filter((c) => c.channelId === ch.id)
 
       const invF2 = 1 / (ch.freqHz * ch.freqHz)
+      // px0/py0 are the fitted apparent-Sun offsets, same convention as
+      // lwasolarutl.refraction_corr. Subtract them so the contours move
+      // back onto the solar center.
       const xOffset = px0 * invF2 + px1
       const yOffset = py0 * invF2 + py1
 
       for (const contour of contoursForChannel) {
         const shiftedPoints = contour.points.map((p) => ({
-          x: p.x + xOffset,
-          y: p.y + yOffset,
+          x: p.x - xOffset,
+          y: p.y - yOffset,
         }))
         items.push({
           channelIndex: ch.index,
@@ -67,7 +74,7 @@ export function ContourPanel({
     }
 
     return items
-  }, [data, params, channelRange, channelCadence])
+  }, [data, params, channelRange, channelCadence, snrFilter])
 
   useEffect(() => {
     const svgEl = svgRef.current
