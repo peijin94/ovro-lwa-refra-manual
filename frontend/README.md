@@ -52,7 +52,8 @@ frequency-dependent offsets:
 Every contour point \((x, y)\) is shifted to \((x - x_\text{offset},
 y - y_\text{offset})\) before rendering with D3, undoing the apparent refraction offset. Moving P0 and P1 smoothly
 updates all contours in the visible channel range so you can visually align
-structures across frequency.*** End Patch```} />
+structures across frequency.
+
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
