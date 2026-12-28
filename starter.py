@@ -1,28 +1,27 @@
 from __future__ import annotations
 
 import os
-import csv
-import re
-from pathlib import Path
-from typing import Any, Dict, List, Tuple
-from datetime import datetime, timezone
 import traceback
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+from typing import Annotated, Any, Dict, List, Tuple
+from urllib.parse import quote, unquote
 
 import h5py
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from skimage import measure
 import uvicorn
-
-from pydantic import BaseModel
-
-from util import recover_fits_from_h5
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, FiniteFloat
+from skimage import measure
 
 from auto_fit import refraction_fit_param
-
+from corrections import CorrectionTable, PARAM_KEYS, filename_time, normalize_time
+from util import recover_fits_from_h5
 
 DATA_DIR = Path(__file__).parent / "data"
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
@@ -43,18 +42,41 @@ app.add_middleware(
 )
 
 
+def _version(path: Path) -> tuple[int, ...]:
+  info = path.stat()
+  return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _decode(path: Path, version: tuple[int, ...]):
+  meta, data = recover_fits_from_h5(str(path), return_data=True)
+  data.setflags(write=False)
+  return meta, data
+
+
+_hdf_lock = Lock()
+
+
+def _decoded_cube(path: Path):
+  # lru_cache alone may decode the same cold entry twice on concurrent requests.
+  path = path.resolve()
+  with _hdf_lock:
+    return _decode(path, _version(path))
+
+
 def _load_image_cube_from_hdf5(hdf5_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+  return _image_arrays(*_decoded_cube(hdf5_path))
+
+
+def _image_arrays(meta, data) -> Tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
   """
-  Load a (channel, y, x) image cube and per-channel frequencies using the
-  existing recover_fits_from_h5 helper from util.py.
+  Extract Stokes I and its axes from one decoded observation.
 
   Returns (freqs_hz, data, x_coords, y_coords) where:
     - data has shape (channel, y, x)
     - x_coords, y_coords are 1D coordinate arrays for the image axes in
       physical units (e.g. arcsec) if available, otherwise None.
   """
-  meta, data = recover_fits_from_h5(str(hdf5_path), return_data=True)  # type: ignore[misc]
-
   # recover_fits_from_h5 returns data with shape (pol, channel, y, x)
   if data.ndim != 4:
     raise ValueError(f"Expected recovered data with 4 dims (pol, ch, y, x), got shape {data.shape}")
@@ -250,541 +272,225 @@ class OutputFileRequest(BaseModel):
   path: str
 
 
-class CommitParamsRequest(BaseModel):
-  filename: str
-  px0: float
-  py0: float
-  px1: float
-  py1: float
-
-
-class DataRootRequest(BaseModel):
-  path: str
-
-
-def _resolve_outfile(path: Path) -> Path:
-  path = path.expanduser()
-  if not path.is_absolute():
-    path = Path.cwd() / path
-  path.parent.mkdir(parents=True, exist_ok=True)
-  return path
-
-
-def _timestamp_from_filename(filename: str) -> str:
-  """
-  Extract a UTC timestamp from the data filename (no trailing Z), falling back to "now" in UTC.
-
-  Expected pattern (from filenames such as
-  ovro-lwa-352.lev1_fch_10s.2024-11-21T183806Z.image_I.hdf):
-
-    YYYY-MM-DDTHHMMSSZ
-  """
-  m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{6}Z)", filename)
-  if m:
-    token = m.group(1)
-    try:
-      dt = datetime.strptime(token, "%Y-%m-%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-      return dt.strftime("%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-      pass
-
-  # Fallback: current UTC time (no Z)
-  dt_now = datetime.now(timezone.utc)
-  return dt_now.strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def _normalize_time(t: str) -> str:
-  """Normalize time string for comparison (strip and remove trailing Z)."""
-  return (t or "").strip().rstrip("Z")
-
-
-def _csv_time(row: Dict[str, str]) -> str | None:
-  """Return a second-resolution UTC time from a CSV row, or None."""
-  for key in ("Time", "time", "DATE-OBS"):
-    raw = (row.get(key) or "").strip()
-    if not raw:
-      continue
-    text = raw.rstrip("Z")
-    match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", text)
-    if match:
-      return match.group(1)
-    match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{6})", text)
-    if match:
-      try:
-        return datetime.strptime(match.group(1), "%Y-%m-%dT%H%M%S").strftime("%Y-%m-%dT%H:%M:%S")
-      except ValueError:
-        continue
-  return None
-
-
-def _finite_csv_value(row: Dict[str, str], keys: Tuple[str, ...], default: float | None = None) -> float | None:
-  """Read the first present column among keys. Missing columns use default."""
-  present = [key for key in keys if key in row]
-  if not present:
-    return default
-  raw = row.get(present[0])
-  if raw is None or str(raw).strip() == "":
-    return None
-  try:
-    value = float(raw)
-  except (TypeError, ValueError):
-    return None
-  if not np.isfinite(value):
-    return None
-  return value
-
-
-def _valid_csv_params(row: Dict[str, str]) -> Dict[str, Any] | None:
-  """
-  Parse one CSV row into Time/px0/px1/py0/py1 when the values are valid.
-
-  Accepts the manual table columns and the smooth-curve aliases used for this
-  event: time, px0_smooth, py0_smooth. px1 and py1 default to 0 when those
-  columns are absent. Rows with a blank or non-finite coefficient are skipped.
-  """
-  timestamp = _csv_time(row)
-  if timestamp is None:
-    return None
-  px0 = _finite_csv_value(row, ("px0", "px0_smooth"))
-  py0 = _finite_csv_value(row, ("py0", "py0_smooth"))
-  px1 = _finite_csv_value(row, ("px1",), default=0.0)
-  py1 = _finite_csv_value(row, ("py1",), default=0.0)
-  if px0 is None or py0 is None or px1 is None or py1 is None:
-    return None
-  return {"Time": timestamp, "px0": px0, "px1": px1, "py0": py0, "py1": py1}
-
-
-def _valid_csv_rows() -> List[Dict[str, Any]]:
-  """Valid parameter rows from the current outfile, in file order."""
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
-    return []
-  rows: List[Dict[str, Any]] = []
-  with outfile.open("r", newline="") as f:
-    for row in csv.DictReader(f):
-      parsed = _valid_csv_params(row)
-      if parsed is not None:
-        rows.append(parsed)
-  return rows
-
-
-def _csv_write_keys(fieldnames: List[str] | None) -> Dict[str, str]:
-  """Column names used when writing params back into an existing CSV."""
-  names = list(fieldnames or [])
-  def pick(primary: str, alias: str) -> str:
-    if primary in names:
-      return primary
-    if alias in names:
-      return alias
-    return primary
-  return {
-    "Time": "Time" if "Time" in names or "time" not in names else "time",
-    "px0": pick("px0", "px0_smooth"),
-    "py0": pick("py0", "py0_smooth"),
-    "px1": "px1",
-    "py1": "py1",
-  }
-
-
-def _commit_params_record(timestamp: str, px0: float, py0: float, px1: float, py1: float) -> None:
-  """
-  Write or update a parameter record in the CSV outfile.
-  Time is stored without trailing Z. If a row with the same Time exists, it is updated in place.
-  """
-  global OUTFILE_PATH
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  target_norm = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
-  values = {
-    "px0": f"{px0:.16e}",
-    "px1": f"{px1:.16e}",
-    "py0": f"{py0:.16e}",
-    "py1": f"{py1:.16e}",
-  }
-
-  if not outfile.exists() or outfile.stat().st_size == 0:
-    fieldnames = ["Time", "px0", "px1", "py0", "py1"]
-    new_row = {"Time": target_norm, **values}
-    with outfile.open("w", newline="") as f:
-      writer = csv.DictWriter(f, fieldnames=fieldnames)
-      writer.writeheader()
-      writer.writerow(new_row)
-    OUTFILE_PATH = outfile
-    return
-
-  with outfile.open("r", newline="") as f:
-    reader = csv.DictReader(f)
-    fieldnames = list(reader.fieldnames or ["Time", "px0", "px1", "py0", "py1"])
-    existing = list(reader)
-
-  keys = _csv_write_keys(fieldnames)
-  for key in keys.values():
-    if key not in fieldnames:
-      fieldnames.append(key)
-
-  rows: List[Dict[str, str]] = []
-  updated = False
-  for row in existing:
-    if _csv_time(row) == target_norm:
-      if not updated:
-        updated_row = dict(row)
-        updated_row[keys["Time"]] = target_norm
-        updated_row[keys["px0"]] = values["px0"]
-        updated_row[keys["px1"]] = values["px1"]
-        updated_row[keys["py0"]] = values["py0"]
-        updated_row[keys["py1"]] = values["py1"]
-        rows.append(updated_row)
-        updated = True
-      # skip duplicate rows with same time
-    else:
-      rows.append(row)
-
-  if not updated:
-    new_row = {name: "" for name in fieldnames}
-    new_row[keys["Time"]] = target_norm
-    new_row[keys["px0"]] = values["px0"]
-    new_row[keys["px1"]] = values["px1"]
-    new_row[keys["py0"]] = values["py0"]
-    new_row[keys["py1"]] = values["py1"]
-    rows.append(new_row)
-
-  with outfile.open("w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(rows)
-
-  OUTFILE_PATH = outfile
-
-
-@app.get("/api/files")
-def list_hdf_files() -> Dict[str, Any]:
-  """
-  List available HDF5/HDF image cubes under the data/ directory.
-  """
-  if not DATA_DIR.is_dir():
-    return {"files": []}
-
-  exts = {".hdf", ".hdf5", ".h5"}
-  files = sorted(p.name for p in DATA_DIR.iterdir() if p.is_file() and p.suffix in exts)
-  return {"files": files}
-
-
-@app.get("/api/data-root")
-def get_data_root() -> Dict[str, Any]:
-  """
-  Return the current server-side data directory used to search for HDF files.
-  """
-  return {"dataRoot": str(DATA_DIR)}
-
-
-@app.post("/api/data-root")
-def set_data_root(req: DataRootRequest) -> Dict[str, Any]:
-  """
-  Update the server-side data directory used to search for HDF files.
-  """
-  global DATA_DIR
-  new_root = Path(req.path).expanduser()
-  if not new_root.is_dir():
-    raise HTTPException(status_code=400, detail=f"Data directory does not exist: {new_root}")
-  DATA_DIR = new_root
-  return {"dataRoot": str(DATA_DIR)}
-
-
-@app.get("/api/output-file")
-def get_output_file() -> Dict[str, Any]:
-  """
-  Return the current CSV outfile path used for manual corrections.
-  """
-  global OUTFILE_PATH
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  return {"outputFile": str(outfile)}
-
-
-@app.post("/api/output-file")
-def set_output_file(req: OutputFileRequest) -> Dict[str, Any]:
-  """
-  Update the CSV outfile path used for manual corrections.
-  """
-  global OUTFILE_PATH
-  new_path = _resolve_outfile(Path(req.path))
-  OUTFILE_PATH = new_path
-  return {"outputFile": str(OUTFILE_PATH)}
-
-
-@app.post("/api/load-params")
-def load_params(req: OutputFileRequest) -> Dict[str, Any]:
-  """
-  Look up previously committed parameters for a given filename timestamp.
-
-  Returns:
-    { "found": false } if no matching record exists, otherwise
-    {
-      "found": true,
-      "px0": float,
-      "py0": float,
-      "px1": float,
-      "py1": float,
-    }
-  """
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
-    return {"found": False}
-
-  target_ts = _timestamp_from_filename(req.path)
-  target_norm = _csv_time({"Time": target_ts}) or _normalize_time(target_ts)
-
-  latest_match: Dict[str, float] | None = None
-  for row in _valid_csv_rows():
-    if row["Time"] == target_norm:
-      latest_match = {
-        "px0": float(row["px0"]),
-        "py0": float(row["py0"]),
-        "px1": float(row["px1"]),
-        "py1": float(row["py1"]),
-      }
-
-  if latest_match is None:
-    return {"found": False}
-
-  return {"found": True, **latest_match}
-
-
-@app.post("/api/commit-params")
-def commit_params(req: CommitParamsRequest) -> Dict[str, Any]:
-  """
-  Append the current parameter set to the CSV outfile.
-  """
-  try:
-    timestamp = _timestamp_from_filename(req.filename)
-    _commit_params_record(timestamp, req.px0, req.py0, req.px1, req.py1)
-  except Exception as exc:  # pragma: no cover - error path
-    traceback.print_exc()
-    raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-  return {"ok": True, "outputFile": str(OUTFILE_PATH)}
-
-
-@app.get("/api/committed-times")
-def committed_times() -> Dict[str, Any]:
-  """Return the Time values already committed in the CSV outfile."""
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
-    return {"times": []}
-  times = [row["Time"] for row in _valid_csv_rows()]
-  return {"times": times}
-
-
-def _time_from_header_meta(meta: Dict[str, Any]) -> str | None:
-  """Best-effort observation time from HDF header metadata (UTC, no trailing Z)."""
-  header = meta.get("header")
-  if header is None:
-    return None
-  for key in ("DATE-OBS", "DATE"):
-    try:
-      val = header.get(key)
-    except Exception:
-      continue
-    if not val:
-      continue
-    text = str(val).strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-      try:
-        return datetime.strptime(text, fmt).strftime("%Y-%m-%dT%H:%M:%S")
-      except ValueError:
-        continue
-    try:
-      return datetime.fromisoformat(text).strftime("%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-      continue
-  return None
-
-
-def _time_from_filename_only(filename: str) -> str | None:
-  """Timestamp from the filename pattern, or None (no 'now' fallback)."""
-  m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{6}Z)", filename)
-  if not m:
-    return None
-  try:
-    dt = datetime.strptime(m.group(1), "%Y-%m-%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S")
-  except ValueError:
-    return None
-
-
-PARAM_KEYS = ("px0", "py0", "px1", "py1")
-
-
-def _params_from_header_meta(meta: Dict[str, Any]) -> Dict[str, float | None]:
-  """Best-effort refraction params (px0/py0/px1/py1) from HDF header metadata."""
-  found: Dict[str, float | None] = {k: None for k in PARAM_KEYS}
-  header = meta.get("header")
-  sources: List[Any] = []
-  if header is not None:
-    sources.append(header)
-  sources.append(meta)
-  for key in PARAM_KEYS:
-    for source in sources:
-      for variant in (key, key.upper()):
-        try:
-          raw = source.get(variant) if hasattr(source, "get") else None
-        except Exception:
-          raw = None
-        if raw is None:
-          continue
-        try:
-          found[key] = float(raw)
-        except (TypeError, ValueError):
-          continue
-        break
-      if found[key] is not None:
-        break
-  return found
-
-
-@app.get("/api/file-times")
-def file_times() -> Dict[str, Any]:
-  """List HDF files with per-file observation times and header params."""
-  if not DATA_DIR.is_dir():
-    return {"files": []}
-  exts = {".hdf", ".hdf5", ".h5"}
-  names = sorted(p.name for p in DATA_DIR.iterdir() if p.is_file() and p.suffix in exts)
-  out: List[Dict[str, Any]] = []
-  for name in names:
-    timestamp: str | None = None
-    header_params: Dict[str, float | None] = {k: None for k in PARAM_KEYS}
-    try:
-      meta = recover_fits_from_h5(str(DATA_DIR / name), return_meta_only=True)
-      if isinstance(meta, dict):
-        timestamp = _time_from_header_meta(meta)
-        header_params = _params_from_header_meta(meta)
-    except Exception:
-      traceback.print_exc()
-    if timestamp is None:
-      timestamp = _time_from_filename_only(name)
-    out.append({"name": name, "time": timestamp, "params": header_params})
-  return {"files": out}
-
-
-@app.get("/api/param-series")
-def param_series() -> Dict[str, Any]:
-  """Return committed CSV rows with numeric params for series plots."""
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
-    return {"rows": []}
-  return {"rows": _valid_csv_rows()}
-
-
 class UpdateHeaderRequest(BaseModel):
   filename: str
 
 
-def _resolve_data_file(filename: str) -> Path:
-  """Resolve a data filename under DATA_DIR, guarding against traversal."""
+class CommitParamsRequest(UpdateHeaderRequest):
+  px0: FiniteFloat
+  py0: FiniteFloat
+  px1: FiniteFloat
+  py1: FiniteFloat
+
+
+@dataclass(frozen=True)
+class Paths:
+  root: Path
+  outfile: Path
+
+
+def _paths(request: Request) -> Paths:
+  # Browser tabs send both paths explicitly on each request. Cookie fallback
+  # keeps the original set-then-get workflow for individual API clients.
+  def path(name: str, default: Path) -> Path:
+    encoded = request.headers.get(f"x-{name}", request.cookies.get(name, ""))
+    return (Path(unquote(encoded)) if encoded else default).expanduser().resolve()
+
+  root = path("data-root", DATA_DIR)
+  outfile = path("output-file", OUTFILE_PATH)
+  if root != DATA_DIR.resolve() and not root.is_dir():
+    raise HTTPException(400, f"Data directory does not exist: {root}")
+  if outfile.exists() and not outfile.is_file():
+    raise HTTPException(400, f"Invalid output file: {outfile}")
+  return Paths(root, outfile)
+
+
+Selection = Annotated[Paths, Depends(_paths)]
+_csv_lock = Lock()
+
+
+@app.get("/api/data-root")
+def get_data_root(paths: Selection):
+  return {"dataRoot": str(paths.root)}
+
+
+@app.post("/api/data-root")
+def set_data_root(req: OutputFileRequest, response: Response):
+  root = Path(req.path).expanduser().resolve()
+  if not root.is_dir():
+    raise HTTPException(400, f"Data directory does not exist: {root}")
+  response.set_cookie("data-root", quote(str(root)), httponly=True, samesite="strict")
+  return {"dataRoot": str(root)}
+
+
+@app.get("/api/output-file")
+def get_output_file(paths: Selection):
+  return {"outputFile": str(paths.outfile)}
+
+
+@app.post("/api/output-file")
+def set_output_file(req: OutputFileRequest, response: Response):
+  path = Path(req.path).expanduser().resolve()
+  if path.exists() and not path.is_file():
+    raise HTTPException(400, f"Invalid output file: {path}")
+  response.set_cookie("output-file", quote(str(path)), httponly=True, samesite="strict")
+  return {"outputFile": str(path)}
+
+
+def _resolve_data_file(root: Path, filename: str) -> Path:
   requested = Path(filename)
   if requested.is_absolute() or ".." in requested.parts:
-    raise HTTPException(status_code=400, detail=f"Invalid filename: {filename}")
-  hdf5_path = (DATA_DIR / requested).resolve()
-  try:
-    inside = hdf5_path.is_relative_to(DATA_DIR.resolve())
-  except AttributeError:  # Python < 3.9
-    inside = str(hdf5_path).startswith(str(DATA_DIR.resolve()))
-  if not inside or not hdf5_path.is_file():
-    raise HTTPException(status_code=404, detail=f"HDF5 file not found: {filename}")
-  return hdf5_path
+    raise HTTPException(400, f"Invalid filename: {filename}")
+  path = (root / requested).resolve()
+  if not path.is_relative_to(root) or not path.is_file():
+    raise HTTPException(404, f"HDF5 file not found: {filename}")
+  return root / requested
 
 
-def _read_csv_rows() -> List[Dict[str, str]]:
-  """Read raw CSV rows (empty when no outfile exists yet)."""
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
+def _data_files(root: Path) -> list[Path]:
+  if not root.is_dir():
     return []
-  with outfile.open("r", newline="") as f:
-    return list(csv.DictReader(f))
+  return sorted(p for p in root.iterdir() if p.suffix.lower() in {".hdf", ".hdf5", ".h5"}
+                and p.is_file() and p.resolve().is_relative_to(root))
 
 
-def _lookup_csv_row(timestamp: str) -> Dict[str, Any] | None:
-  target = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
-  latest: Dict[str, Any] | None = None
-  for row in _valid_csv_rows():
-    if row["Time"] == target:
-      latest = row
-  return latest
+@app.get("/api/files")
+def list_hdf_files(paths: Selection):
+  return {"files": [p.name for p in _data_files(paths.root)]}
 
 
-def _write_params_to_header(hdf5_path: Path, px0: float, py0: float, px1: float, py1: float) -> None:
-  """Store refraction params as PX0/PY0/PX1/PY1 attrs on the ch_vals group."""
-  with h5py.File(hdf5_path, "r+") as f:
+@lru_cache(maxsize=4096)
+def _file_info(path: Path, version: tuple[int, ...]):
+  """Cache only small scalar metadata, keyed by file identity and modification."""
+  # Only read the attributes needed by the timeline. Missing frequency or
+  # cube-shape metadata must not change the frame's timestamp.
+  header = {}
+  try:
+    with _hdf_lock, h5py.File(path, "r") as handle:
+      attrs = handle["ch_vals"].attrs
+      for name in ("DATE-OBS", *PARAM_KEYS):
+        header[name] = attrs.get(name.upper(), attrs.get(name.lower()))
+  except (OSError, KeyError, TypeError, ValueError):
+    # A damaged cube must not hide the rest of the directory.
+    traceback.print_exc()
+  date = header.get("DATE-OBS")
+  if isinstance(date, bytes):
+    date = date.decode("ascii", errors="replace")
+  time = normalize_time(str(date)) or filename_time(path.name)
+  params = {k: _finite_or_none(header.get(k)) for k in PARAM_KEYS}
+  return {"name": path.name, "time": time, "params": params}
+
+
+def _catalog(root: Path):
+  return [_file_info(p, _version(p)) for p in _data_files(root)]
+
+
+def _observation_time(root: Path, filename: str) -> str:
+  path = _resolve_data_file(root, filename)
+  time = _file_info(path, _version(path))["time"]
+  if not time:
+    raise HTTPException(422, f"No DATE-OBS or filename timestamp for {filename}")
+  return time
+
+
+def _table(paths: Paths, files=None) -> CorrectionTable:
+  if files is None:
+    files = _catalog(paths.root)
+  return CorrectionTable(paths.outfile, (f["time"] for f in files if f["time"]))
+
+
+@app.get("/api/workspace")
+def workspace(paths: Selection):
+  files = _catalog(paths.root)
+  return {
+    "dataRoot": str(paths.root), "outputFile": str(paths.outfile),
+    "files": files, "rows": list(_table(paths, files).rows.values()),
+  }
+
+
+@app.get("/api/file-times")
+def file_times(paths: Selection):
+  return {"files": _catalog(paths.root)}
+
+
+@app.get("/api/param-series")
+def param_series(paths: Selection):
+  return {"rows": list(_table(paths).rows.values())}
+
+
+@app.get("/api/committed-times")
+def committed_times(paths: Selection):
+  return {"times": list(_table(paths).rows)}
+
+
+@app.post("/api/load-params")
+def load_params(req: OutputFileRequest, paths: Selection):
+  time = _observation_time(paths.root, req.path)
+  row = _table(paths).rows.get(time)
+  if row is None:
+    return {"found": False}
+  return {"found": True, **{k: row[k] for k in PARAM_KEYS}}
+
+
+@app.post("/api/commit-params")
+def commit_params(req: CommitParamsRequest, paths: Selection):
+  time = _observation_time(paths.root, req.filename)
+  # Serialize read/modify/replace for tabs intentionally sharing one CSV.
+  with _csv_lock:
+    _table(paths).commit(time, {k: getattr(req, k) for k in PARAM_KEYS})
+  return {"ok": True, "time": time, "outputFile": str(paths.outfile)}
+
+
+@app.post("/api/uncommit")
+def uncommit(req: UpdateHeaderRequest, paths: Selection):
+  time = _observation_time(paths.root, req.filename)
+  with _csv_lock:
+    if not _table(paths).remove(time):
+      raise HTTPException(404, f"No committed row for {time}.")
+  return {"ok": True, "time": time}
+
+
+def _write_params_to_header(path: Path, row: dict) -> None:
+  with _hdf_lock, h5py.File(path, "r+") as f:
     if "ch_vals" not in f:
-      raise HTTPException(status_code=400, detail=f"Not a refraction image cube: {hdf5_path.name}")
-    grp = f["ch_vals"]
-    grp.attrs["PX0"] = float(px0)
-    grp.attrs["PY0"] = float(py0)
-    grp.attrs["PX1"] = float(px1)
-    grp.attrs["PY1"] = float(py1)
+      raise HTTPException(400, f"Not a refraction image cube: {path.name}")
+    for key in PARAM_KEYS:
+      f["ch_vals"].attrs[key.upper()] = float(row[key])
 
 
 @app.post("/api/update-header")
-def update_header(req: UpdateHeaderRequest) -> Dict[str, Any]:
-  """Write the CSV-committed params for one file into its HDF header (CSV is the gold standard)."""
-  hdf5_path = _resolve_data_file(req.filename)
-  timestamp = _timestamp_from_filename(req.filename)
-  row = _lookup_csv_row(timestamp)
+def update_header(req: UpdateHeaderRequest, paths: Selection):
+  time = _observation_time(paths.root, req.filename)
+  row = _table(paths).rows.get(time)
   if row is None:
-    raise HTTPException(
-      status_code=404,
-      detail=f"No committed CSV row for {timestamp}. Commit first.",
-    )
-  try:
-    px0, py0, px1, py1 = (float(row[k]) for k in ("px0", "py0", "px1", "py1"))
-  except (KeyError, TypeError, ValueError):
-    raise HTTPException(status_code=500, detail=f"Stored CSV row for {timestamp} has non-numeric params.")
-  _write_params_to_header(hdf5_path, px0, py0, px1, py1)
-  return {"ok": True, "time": timestamp}
+    raise HTTPException(404, f"No committed CSV row for {time}. Commit first.")
+  _write_params_to_header(_resolve_data_file(paths.root, req.filename), row)
+  return {"ok": True, "time": time}
 
 
 @app.post("/api/update-all-headers")
-def update_all_headers() -> Dict[str, Any]:
-  """Write every CSV-committed row into its matching file header."""
-  rows = _valid_csv_rows()
-  table = {r["Time"]: r for r in rows}
-  if not DATA_DIR.is_dir():
-    return {"updated": [], "skipped": []}
-  exts = {".hdf", ".hdf5", ".h5"}
-  updated: List[str] = []
-  skipped: List[str] = []
-  for path in sorted(p for p in DATA_DIR.iterdir() if p.is_file() and p.suffix in exts):
-    timestamp: str | None = None
-    try:
-      meta = recover_fits_from_h5(str(path), return_meta_only=True)
-      if isinstance(meta, dict):
-        timestamp = _time_from_header_meta(meta)
-    except Exception:
-      traceback.print_exc()
-    if timestamp is None:
-      timestamp = _time_from_filename_only(path.name)
-    row = table.get(_csv_time({"Time": timestamp or ""}) or "")
+def update_all_headers(paths: Selection):
+  files = _catalog(paths.root)
+  table = _table(paths, files)
+  updated, skipped = [], []
+  for entry in files:
+    name = entry["name"]
+    row = table.rows.get(entry["time"])
     if row is None:
-      skipped.append(path.name)
+      skipped.append(name)
       continue
-    try:
-      px0, py0, px1, py1 = (float(row[k]) for k in ("px0", "py0", "px1", "py1"))
-    except (KeyError, TypeError, ValueError):
-      skipped.append(path.name)
-      continue
-    _write_params_to_header(path, px0, py0, px1, py1)
-    updated.append(path.name)
+    _write_params_to_header(_resolve_data_file(paths.root, name), row)
+    updated.append(name)
   return {"updated": updated, "skipped": skipped}
 
 
 @app.get("/api/browse")
-def browse(path: str = Query("")) -> Dict[str, Any]:
+def browse(paths: Selection, path: str = Query("")) -> Dict[str, Any]:
   """List subdirectories and CSV files under a server-side directory."""
   if path:
     target = Path(path).expanduser()
   else:
-    try:
-      default = _resolve_outfile(OUTFILE_PATH).parent
-    except Exception:
-      default = Path.home()
+    default = paths.outfile.parent
     target = default if default.is_dir() else Path.home()
   try:
     resolved = target.resolve()
@@ -807,43 +513,25 @@ def browse(path: str = Query("")) -> Dict[str, Any]:
   return {"cwd": str(resolved), "parent": parent, "dirs": sorted(dirs), "csvs": sorted(csvs)}
 
 
-def _nan_to_none(v: Any) -> float | None:
+def _finite_or_none(v: Any) -> float | None:
   try:
-    if v is None or (isinstance(v, float) and np.isnan(v)):
-      return None
-    return float(v)
+    value = float(v)
+    return value if np.isfinite(value) else None
   except (TypeError, ValueError):
     return None
 
 
-@app.post("/api/uncommit")
-def uncommit(req: UpdateHeaderRequest) -> Dict[str, Any]:
-  """Remove the committed CSV row for one file (un-commit)."""
-  timestamp = _timestamp_from_filename(req.filename)
-  target = _csv_time({"Time": timestamp}) or _normalize_time(timestamp)
-  outfile = _resolve_outfile(OUTFILE_PATH)
-  if not outfile.exists():
-    raise HTTPException(status_code=404, detail=f"No committed row for {timestamp}.")
-  with outfile.open("r", newline="") as f:
-    reader = csv.DictReader(f)
-    fieldnames = list(reader.fieldnames or ["Time", "px0", "px1", "py0", "py1"])
-    rows = list(reader)
-  kept = [r for r in rows if _csv_time(r) != target]
-  if len(kept) == len(rows):
-    raise HTTPException(status_code=404, detail=f"No committed row for {timestamp}.")
-  with outfile.open("w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(kept)
-  return {"ok": True, "time": timestamp}
+def _solar_radius_arcsec(meta) -> float | None:
+  radius = _finite_or_none((meta.get("header") or {}).get("RSUN_OBS"))
+  return radius if radius is not None and radius > 0 else None
 
 
 @app.post("/api/auto-fit")
-def auto_fit_file(req: UpdateHeaderRequest) -> Dict[str, Any]:
+def auto_fit_file(req: UpdateHeaderRequest, paths: Selection) -> Dict[str, Any]:
   """Fit refraction params automatically (quiet-Sun center-of-mass vs 1/f^2)."""
-  hdf5_path = _resolve_data_file(req.filename)
+  hdf5_path = _resolve_data_file(paths.root, req.filename)
   try:
-    meta, data = recover_fits_from_h5(str(hdf5_path), return_data=True)
+    meta, data = _decoded_cube(hdf5_path)
     if not isinstance(meta, dict):
       raise ValueError("No metadata recovered from file")
     record = refraction_fit_param(data=data, meta=meta)
@@ -851,10 +539,10 @@ def auto_fit_file(req: UpdateHeaderRequest) -> Dict[str, Any]:
     traceback.print_exc()
     raise HTTPException(status_code=500, detail=f"Auto fit failed: {exc}") from exc
   return {
-    "px0": _nan_to_none(record.get("px0")),
-    "py0": _nan_to_none(record.get("py0")),
-    "px1": _nan_to_none(record.get("px1")),
-    "py1": _nan_to_none(record.get("py1")),
+    "px0": _finite_or_none(record.get("px0")),
+    "py0": _finite_or_none(record.get("py0")),
+    "px1": _finite_or_none(record.get("px1")),
+    "py1": _finite_or_none(record.get("py1")),
     "nUsed": int(record.get("n_used", 0)),
     "nRequired": int(record.get("n_required", 0)),
   }
@@ -862,6 +550,7 @@ def auto_fit_file(req: UpdateHeaderRequest) -> Dict[str, Any]:
 
 @app.get("/api/contours")
 def get_contours(
+    paths: Selection,
     filename: str = Query(..., description="HDF5 file name under the data/ directory"),
     contour_value: float = Query(1e6, description="Base contour value at reference frequency"),
     value_power_index: float = Query(0.0, description="Power index R in (freq/freq0)**R"),
@@ -880,16 +569,7 @@ def get_contours(
 
   The frontend expects the JSON structure documented in `frontend/CONTOUR_API.md`.
   """
-  requested = Path(filename)
-  if requested.is_absolute() or ".." in requested.parts:
-    raise HTTPException(status_code=400, detail=f"Invalid filename: {filename}")
-  hdf5_path = (DATA_DIR / requested).resolve()
-  try:
-    inside = hdf5_path.is_relative_to(DATA_DIR.resolve())
-  except AttributeError:  # Python < 3.9
-    inside = str(hdf5_path).startswith(str(DATA_DIR.resolve()))
-  if not inside or not hdf5_path.is_file():
-    raise HTTPException(status_code=404, detail=f"HDF5 file not found: {filename}")
+  hdf5_path = _resolve_data_file(paths.root, filename)
 
   channel_indices: List[int] | None = None
   if channels is not None:
@@ -899,7 +579,8 @@ def get_contours(
       raise HTTPException(status_code=400, detail=f"Invalid channels list: {channels}") from exc
 
   try:
-    freqs_hz, data, x_coords, y_coords = _load_image_cube_from_hdf5(hdf5_path)
+    meta, cube = _decoded_cube(hdf5_path)
+    freqs_hz, data, x_coords, y_coords = _image_arrays(meta, cube)
     payload = _build_multi_channel_contours(
       freqs_hz,
       data,
@@ -910,6 +591,7 @@ def get_contours(
       max_channels=None if channel_indices is not None else max_channels,
       channel_indices=channel_indices,
     )
+    payload["solarRadiusArcsec"] = _solar_radius_arcsec(meta)
   except Exception as exc:  # pragma: no cover - error path
     # Log full traceback to help with debugging in development.
     traceback.print_exc()
@@ -920,19 +602,11 @@ def get_contours(
 
 @app.get("/api/channel-list")
 def get_channel_list(
+    paths: Selection,
     filename: str = Query(..., description="HDF5 file name under the data/ directory"),
 ) -> Dict[str, Any]:
   """Return channel metadata and SNR without computing contours."""
-  requested = Path(filename)
-  if requested.is_absolute() or ".." in requested.parts:
-    raise HTTPException(status_code=400, detail=f"Invalid filename: {filename}")
-  hdf5_path = (DATA_DIR / requested).resolve()
-  try:
-    inside = hdf5_path.is_relative_to(DATA_DIR.resolve())
-  except AttributeError:  # Python < 3.9
-    inside = str(hdf5_path).startswith(str(DATA_DIR.resolve()))
-  if not inside or not hdf5_path.is_file():
-    raise HTTPException(status_code=404, detail=f"HDF5 file not found: {filename}")
+  hdf5_path = _resolve_data_file(paths.root, filename)
 
   try:
     freqs_hz, data, _x_coords, _y_coords = _load_image_cube_from_hdf5(hdf5_path)

@@ -1,38 +1,32 @@
-import { useCallback, useEffect, useState } from 'react'
-import { browseDirectory } from '../api'
+import { useEffect, useState } from 'react'
+import type { Api, BrowseResult } from '../api'
 
 type CsvBrowserProps = {
-  open: boolean
+  api: Api
   onClose: () => void
   onSelect: (path: string) => void
 }
 
-export function CsvBrowser({ open, onClose, onSelect }: CsvBrowserProps) {
-  const [cwd, setCwd] = useState('')
-  const [parent, setParent] = useState<string | null>(null)
-  const [dirs, setDirs] = useState<string[]>([])
-  const [csvs, setCsvs] = useState<string[]>([])
+export function CsvBrowser({ api, onClose, onSelect }: CsvBrowserProps) {
+  const [path, setPath] = useState('')
+  const [listing, setListing] = useState<BrowseResult | null>(null)
   const [error, setError] = useState<string | null>(null)
-
-  const load = useCallback(async (path?: string) => {
-    try {
-      setError(null)
-      const res = await browseDirectory(path)
-      setCwd(res.cwd)
-      setParent(res.parent)
-      setDirs(res.dirs)
-      setCsvs(res.csvs)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to list directory')
-    }
-  }, [])
+  const { cwd = '', parent, dirs = [], csvs = [] } = listing ?? {}
 
   useEffect(() => {
-    if (open) load()
-  }, [open, load])
+    const controller = new AbortController()
+    api.browse(path, controller.signal).then((result) => {
+      if (!controller.signal.aborted) {
+        setListing(result)
+        setError(null)
+      }
+    }).catch((err) => {
+      if (!controller.signal.aborted) setError(err.message)
+    })
+    return () => controller.abort()
+  }, [api, path])
 
   useEffect(() => {
-    if (!open) return
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
     }
@@ -40,9 +34,7 @@ export function CsvBrowser({ open, onClose, onSelect }: CsvBrowserProps) {
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [open, onClose])
-
-  if (!open) return null
+  }, [onClose])
 
   const join = (name: string) => (cwd.endsWith('/') ? `${cwd}${name}` : `${cwd}/${name}`)
 
@@ -54,12 +46,12 @@ export function CsvBrowser({ open, onClose, onSelect }: CsvBrowserProps) {
         {error && <div className="browser-error">{error}</div>}
         <div className="browser-list">
           {parent && (
-            <button type="button" className="browser-row" onClick={() => load(parent)}>
+            <button type="button" className="browser-row" onClick={() => setPath(parent)}>
               .. (up)
             </button>
           )}
           {dirs.map((d) => (
-            <button key={d} type="button" className="browser-row dir" onClick={() => load(join(d))}>
+            <button key={d} type="button" className="browser-row dir" onClick={() => setPath(join(d))}>
               {d}/
             </button>
           ))}

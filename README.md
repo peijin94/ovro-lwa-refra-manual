@@ -5,7 +5,7 @@ Web app for interactively fitting **px0, py0, px1, py1** so that multi-frequency
 - **x_offset** = px0 / f² + px1  
 - **y_offset** = py0 / f² + py1  
 
-where *f* is channel frequency. Results are written to a CSV (e.g. `manual_corr.csv`) keyed by observation time (UTC from the data filename).
+where *f* is channel frequency in Hz. Results are written to a CSV (e.g. `manual_corr.csv`) keyed by the UTC observation time.
 
 
 ---
@@ -30,7 +30,7 @@ cd ovro-lwa-refra-manual
 
 ### 2. Install dependencies
 
-Requires Python 3.10+.
+Requires Python 3.11 or newer. Python 3.12 is tested with the pinned dependencies.
 
 ```bash
 python -m venv .venv
@@ -43,7 +43,7 @@ You only need Node.js if you want to develop the UI itself (see `frontend/README
 
 ### 3. Get data
 
-Put HDF5 image cubes in the `data/` directory — or, once the app is running, point it at any other folder with **Select data folder**. Filenames should contain a UTC timestamp like `2024-11-21T183806Z` so commits match files.
+Put HDF5 image cubes in the `data/` directory — or, once the app is running, point it at any other folder with **Select data folder**. The app reads `DATE-OBS` from each HDF header. If it is missing or invalid, the app looks for a UTC timestamp such as `2024-11-21T183806Z` in the filename.
 
 ### 4. Run the app
 
@@ -75,19 +75,22 @@ the contours line up across frequency. These coefficients are the apparent solar
 
 Three columns: controls left, plots middle, files + fit history right.
 
-- **Control** (left): P0 and P1 joysticks and numeric Px/Py, **Previous/Next file** buttons with the current file name, **Auto** (automatic quiet-Sun fit, fills the working values), **Commit**, and **Un-commit** (removes the current file's CSV row).
+- **Control** (left): P0 and P1 joysticks and numeric Px/Py, **Previous/Next file** buttons with the UTC observation time, **Auto** (automatic quiet-Sun fit, fills the working values), **Commit**, and **Un-commit** (removes the current file's CSV row).
 - **Headers** (left, below Control): **Update header** writes the current file's CSV-committed row into its HDF header (`PX0/PY0/PX1/PY1`); **Update all headers** does this for every file with a CSV row.
-- **Settings** (left): Contour value (slider 0–1e6) and power-index (slider −1–1), each with an exact-entry field; Draw Sun, channel range, channel cadence.
-- **Contour** (middle): Multi-channel contours with the current px0, py0, px1, py1 applied. A dashed circle marks the solar disk at 1 R⊙ = 960 arcsec (if “Draw Sun R⊙” is on).
-- **Timeline** (middle, below Contour): One clickable block per file ordered by the observation time read from each file's `DATE-OBS` header (filename timestamp as fallback). Green = committed to the CSV, hollow = pending, cyan ring = current file. Click a block to switch files.
+- **Settings** (left): Contour value (slider 0–1e6) and power-index (slider −1–1), each with an exact-entry field; Draw Sun, SNR > 10, channel range, channel cadence.
+- **Contour** shows multi-channel contours with the current correction applied. “Draw Sun R⊙” displays the fixed X = 0 and Y = 0 axes and a dotted optical limb using the observation’s `RSUN_OBS` (960″ fallback). Bright emission near or beyond the limb can bias the fitted center. Compare opposing arcs of the diffuse radio disk, whose extent can vary with frequency.
+- **Timeline** shows one block per file at its UTC observation time, using `DATE-OBS` or the filename timestamp as a fallback. Green marks committed frames, hollow blocks mark pending frames, and a cyan outline marks the current frame. Click a block to switch files.
+  - Scroll over the track to zoom at the pointer, or use **+** and **−**. Drag the track, scroll horizontally, or slide the bar below it to pan.
+  - **Locate frame** returns to the selected file after you pan away. **All** restores the full range. Zooming and panning preserve the active frame and working coefficients.
 - **Files** (right): Data file list, data folder (changing the folder text and leaving the field, or pressing Enter, switches the data directory and re-reads every file header), and output CSV path with **Select .csv** (in-app server file browser; the chosen table becomes the working file).
-- **Fit series** (right, below Files): Four rows plotting **p0x, p0y, p1x, p1y** against observation time — green dots/line for committed CSV rows, a cyan dot for the current working values, and orange triangles for any px0/py0/px1/py1 found in the HDF file headers (checked on every folder load). The **Interpolate** switch at the bottom snaps the working values to the committed series (linear, last, or spline) whenever a frame without its own commit loads.
+- **Fit series** shares the timeline's visible UTC range. Each plot shows committed CSV values in green, the current working value in cyan, and HDF header values as orange triangles. Hover over a green point to inspect its value. The plots and interpolation exclude CSV rows from dates absent from the loaded observations. The original CSV remains intact.
+  - **Interpolate** estimates uncommitted frames using linear, last-value, or spline interpolation. It uses eligible rows even when they are outside the zoomed view.
 
 ### Param sources
 
 Three copies of the params exist, and the UI keeps them visually distinct:
 
-- **Committed** — rows in the output CSV. Always in sync with the file on disk; plotted green in Fit series and as green timeline blocks.
+- **Committed** — rows in the output CSV. Shown in green in Fit series and on the timeline. Reload the page after external edits or changes from another tab.
 - **Working** — the P0/P1 values in the frontend. Edits, joystick drags, and **Auto** only touch these (cyan dot); they vanish on reload unless committed.
 - **Header** — `PX0/PY0/PX1/PY1` attributes inside each HDF file, written by **Update header(s)** from committed rows and plotted as orange triangles.
 
@@ -100,7 +103,7 @@ Three copies of the params exist, and the UI keeps them visually distinct:
 2. **Tune contour display (Settings)**  
    - **Contour value**: Base contour level (blur to apply).  
    - **Power-index**: Exponent for scaling level with frequency (blur to apply).  
-   - **Channel range** and **Channel cadence**: Which channels to show and how many to skip.  
+   - **Channel range** is inclusive. **SNR > 10** keeps channels whose peak exceeds ten times the RMS in the upper-right corner (10% of each axis). **Channel cadence** is applied once to the remaining channels. A cadence of 5 shows the first, sixth, eleventh, and so on.
    Use these so the contours are visible and not too crowded.
 
 3. **Align contours with P0 and P1 (Control)**  
@@ -112,7 +115,7 @@ Three copies of the params exist, and the UI keeps them visually distinct:
 
 4. **Save the parameters**  
    - Click **Commit**.  
-   - The app writes one row to the output CSV: **Time** (UTC from the current data filename, no trailing “Z”), **px0, px1, py0, py1**.  
+   - The output CSV stores the UTC observation **Time** (with fractional seconds and no trailing “Z”) and **px0, px1, py0, py1**.
    - If a row with the same Time already exists, that row is updated instead of adding a duplicate.
 
 5. **Move to the next file (optional)**  
@@ -129,11 +132,19 @@ Three copies of the params exist, and the UI keeps them visually distinct:
 
 ```csv
 Time,px0,px1,py0,py1
-2024-11-21T18:38:06,2.1132970174153646e+18,-4.3287509918212891e+02,-3.8650665283203130e+17,-6.7074890136718750e+01
+2024-11-21T18:38:06.341,2.1132970174153646e+18,-4.3287509918212891e+02,-3.8650665283203130e+17,-6.7074890136718750e+01
 ```
 
-- **Time**: UTC timestamp derived from the data filename (no “Z” suffix).  
+- **Time** is the UTC observation timestamp with fractional seconds preserved. Trailing zeros are omitted.
 - **px0, px1, py0, py1**: Scientific-notation values. They are the apparent solar offsets, **x = px0/f² + px1**, **y = py0/f² + py1**. The display and the pipeline correction subtract that offset.
+
+### Matching observations and editing existing tables
+
+- The display, commit, un-commit, and both header actions use the same UTC key. If neither the header nor filename supplies a time, the frame can be inspected but has no writable correction key.
+- An older whole-second CSV row can match a fractional observation when there is only one distinct observation time in that second and the table contains no fractional timestamp in that second. Editing that row upgrades its timestamp to full precision. When multiple frames share a second, use their exact observation times.
+- If several valid rows have the same UTC key, the last valid row supplies the displayed and exported coefficients. Commit consolidates duplicates for that key. Un-commit removes all rows for that key.
+- Tables containing only `time,px0_smooth,py0_smooth` use zero for each absent P1 column. On the first commit, the app adds the missing columns and fills them with zeros for the other rows. Existing blank or non-finite coefficients remain invalid.
+- Each browser tab remembers its folder and CSV across reloads. Selecting another folder, file, or table discards uncommitted edits and cancels any pending Auto result. A frame without a commit starts at zero unless interpolation is enabled.
 
 ### Tips
 
@@ -145,10 +156,22 @@ Time,px0,px1,py0,py1
 
 ## Summary
 
-1. Put HDF5 files in `data/`, run backend and frontend.  
+1. Put HDF5 files in `data/` and run `python starter.py`.
 2. Select a **Data file** and optional **Out .csv** (via **Select .csv**).  
 3. Adjust **Contour value** and **Settings** so contours are visible.  
 4. Use **P0** and **P1** (joysticks or Px/Py) to align contours across frequency.  
 5. Click **Commit** to write or update **Time, px0, px1, py0, py1** in the CSV.  
 6. Use **‹** / **›** or the **Timeline** blocks to process more files and build the full correction table.  
 7. Optionally push the table back into the data files with **Update header** / **Update all headers**.
+
+## Development checks
+
+Run these commands from the project root in your virtual environment.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python -m scripts_test.test_hdf5
+```
+
+The regression tests use temporary synthetic cubes and CSVs. The last command separately checks any local cubes in `data/` in read-only mode. See the [frontend guide](frontend/README.md) for the development server, lint, and production build.

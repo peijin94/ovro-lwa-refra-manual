@@ -27,13 +27,14 @@ def thresh_func(freq):
 
 
 def find_quite_sun_region(data, thresh, min_size, convex_hull=False):
+    # scikit-image 0.26 removes areas <= max_size, previously < min_size.
     threshed_img = data > thresh
     threshed_img_1st = remove_small_objects(
-        threshed_img, min_size=min_size, connectivity=1
+        threshed_img, max_size=min_size - 1, connectivity=1
     )
     threshed_img_2nd = binary_erosion(threshed_img_1st, iterations=3)
     threshed_img_3rd = remove_small_objects(
-        threshed_img_2nd, min_size=min_size, connectivity=1
+        threshed_img_2nd, max_size=min_size - 1, connectivity=1
     )
     threshed_img_4th = binary_dilation(threshed_img_3rd, iterations=3)
     if convex_hull:
@@ -151,7 +152,7 @@ def refraction_fit_param(
 
     header = meta.get("header") or {}
     try:
-        reftime = str(header.get("DATE-OBS", ""))[:19]
+        reftime = str(header.get("DATE-OBS", ""))
     except Exception:
         reftime = ""
 

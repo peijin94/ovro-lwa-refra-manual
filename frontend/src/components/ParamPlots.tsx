@@ -1,7 +1,8 @@
 import { useMemo } from 'react'
-import type { HeaderParams, ParamSeriesRow } from '../api'
+import type { ParamSeriesRow } from '../api'
 import type { Params } from '../types'
-import { epochFromCsvTime, epochFromFilename } from '../time'
+import { formatUtc, inRange, position, relativeMillis } from '../time'
+import type { Timeline, TimeRange } from '../time'
 import type { InterpMethod } from '../interp'
 
 export type { InterpMethod }
@@ -9,8 +10,9 @@ export type { InterpMethod }
 type ParamPlotsProps = {
   /** Committed CSV rows (numeric params). */
   series: ParamSeriesRow[]
-  /** Per-file header times + header params (null when the header lacks them). */
-  fileTimes: { name: string; time: string | null; params: HeaderParams }[]
+  excludedDates: number
+  timeline: Timeline
+  view: TimeRange
   selectedFile: string | null
   /** Current (possibly uncommitted) working params. */
   current: Params
@@ -29,65 +31,44 @@ const PLOTS = [
   { key: 'py1', label: 'p1y' },
 ] as const
 
-type PlotKey = (typeof PLOTS)[number]['key']
-
-function epochForFileTimesEntry(name: string, time: string | null): number | null {
-  if (time) {
-    const e = epochFromCsvTime(time)
-    if (e !== null) return e
-  }
-  return epochFromFilename(name)
-}
-
 function MiniPlot({
   label,
+  origin,
+  view,
   committed,
   header,
   current,
 }: {
   label: string
+  origin: number
+  view: TimeRange
   committed: Point[]
   header: Point[]
   current: Point | null
 }) {
   const W = 300
   const H = 118
-  const padL = 6
-  const padR = 6
-  const padT = 6
-  const padB = 16
+  const padL = 52
+  const padR = 8
+  const padT = 9
+  const padB = 20
 
   const all = current ? [...committed, ...header, current] : [...committed, ...header]
-  if (all.length === 0) {
-    return (
-      <div className="mini-plot">
-        <div className="mini-plot-title">{label}</div>
-        <div className="mini-plot-empty">No data</div>
-      </div>
-    )
-  }
-
-  let t0 = Math.min(...all.map((p) => p.t))
-  let t1 = Math.max(...all.map((p) => p.t))
-  if (t1 === t0) t1 = t0 + 1000
-  const vs = all.map((p) => p.v).filter((v) => Number.isFinite(v))
-  let v0 = Math.min(...vs)
-  let v1 = Math.max(...vs)
+  const { start: t0, end: t1 } = view
+  const vs = all.map(p => p.v)
+  let v0 = vs.length ? Math.min(...vs) : 0
+  let v1 = vs.length ? Math.max(...vs) : 0
   if (v1 === v0) {
     const d = Math.abs(v0) * 0.1 || 1
     v0 -= d
     v1 += d
   }
 
-  const X = (t: number) => padL + ((t - t0) / (t1 - t0)) * (W - padL - padR)
+  const X = (t: number) => padL + position(t, view) * (W - padL - padR)
   const Y = (v: number) => padT + (1 - (v - v0) / (v1 - v0)) * (H - padT - padB)
 
-  const fmtT = (t: number) => {
-    const d = new Date(t)
-    const p = (v: number) => String(v).padStart(2, '0')
-    return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
-  }
-  const fmtV = (v: number) => v.toExponential(1)
+  const fmtT = (t: number) => formatUtc(origin, t, t1 - t0)
+  const fmtV = (v: number) => v === 0 ? '0' : v.toExponential(1).replace('e+', 'e')
 
   const line = committed
     .slice()
@@ -99,6 +80,24 @@ function MiniPlot({
     <div className="mini-plot">
       <div className="mini-plot-title">{label}</div>
       <svg viewBox={`0 0 ${W} ${H}`} className="mini-plot-svg">
+        {vs.length ? (
+          <g fill="#94a3b8" fontSize={9} textAnchor="end">
+            {[v0, v1].map(v => (
+              <g key={v}>
+                <line x1={padL} x2={W - padR} y1={Y(v)} y2={Y(v)} stroke="#1e293b" />
+                <text x={padL - 7} y={Y(v) + 3}>{fmtV(v)}</text>
+              </g>
+            ))}
+            {current && (
+              <line x1={X(current.t)} x2={X(current.t)} y1={padT} y2={H - padB}
+                stroke="#22d3ee" strokeDasharray="3 3" opacity={0.5} />
+            )}
+          </g>
+        ) : (
+          <text x={W / 2} y={H / 2} textAnchor="middle" fill="#94a3b8" fontSize={10}>
+            No values in view
+          </text>
+        )}
         {committed.length > 1 && (
           <polyline points={line} fill="none" stroke="#10b981" strokeWidth={1.5} opacity={0.7} />
         )}
@@ -110,23 +109,17 @@ function MiniPlot({
           />
         ))}
         {committed.map((p, i) => (
-          <circle key={`c${i}`} cx={X(p.t)} cy={Y(p.v)} r={3} fill="#10b981" />
+          <circle key={`c${i}`} cx={X(p.t)} cy={Y(p.v)} r={3} fill="#10b981">
+            <title>{fmtT(p.t)} UTC · {p.v.toPrecision(6)}</title>
+          </circle>
         ))}
         {current && (
           <circle cx={X(current.t)} cy={Y(current.v)} r={4.5} fill="#22d3ee" stroke="#fff" strokeWidth={1} />
         )}
-        <text x={padL} y={H - 4} fontSize={9} fill="#6b7280">
-          {fmtT(t0)}
-        </text>
-        <text x={W - padR} y={H - 4} fontSize={9} fill="#6b7280" textAnchor="end">
-          {fmtT(t1)}
-        </text>
-        <text x={padL} y={padT + 8} fontSize={9} fill="#6b7280">
-          {fmtV(v1)}
-        </text>
-        <text x={padL} y={H - padB} fontSize={9} fill="#6b7280">
-          {fmtV(v0)}
-        </text>
+        <g fontSize={9} fill="#94a3b8">
+          <text x={padL} y={H - 5}>{fmtT(t0)}</text>
+          {t1 !== t0 && <text x={W - padR} y={H - 5} textAnchor="end">{fmtT(t1)}</text>}
+        </g>
       </svg>
     </div>
   )
@@ -134,7 +127,9 @@ function MiniPlot({
 
 export function ParamPlots({
   series,
-  fileTimes,
+  excludedDates,
+  timeline,
+  view,
   selectedFile,
   current,
   interpOn,
@@ -142,49 +137,35 @@ export function ParamPlots({
   interpMethod,
   onMethodChange,
 }: ParamPlotsProps) {
-  const committedByKey = useMemo(() => {
-    const out: Record<PlotKey, Point[]> = { px0: [], py0: [], px1: [], py1: [] }
-    for (const row of series) {
-      const t = epochFromCsvTime(row.Time)
-      if (t === null) continue
-      for (const { key } of PLOTS) {
-        const v = row[key]
-        if (Number.isFinite(v)) out[key].push({ t, v })
-      }
-    }
-    return out
-  }, [series])
-
-  const headerByKey = useMemo(() => {
-    const out: Record<PlotKey, Point[]> = { px0: [], py0: [], px1: [], py1: [] }
-    for (const entry of fileTimes) {
-      const t = epochForFileTimesEntry(entry.name, entry.time)
-      if (t === null) continue
-      for (const { key } of PLOTS) {
-        const v = entry.params[key]
-        if (typeof v === 'number' && Number.isFinite(v)) out[key].push({ t, v })
-      }
-    }
-    return out
-  }, [fileTimes])
-
-  const selectedEpoch = useMemo(() => {
-    if (!selectedFile) return null
-    const entry = fileTimes.find((e) => e.name === selectedFile)
-    if (!entry) return epochFromFilename(selectedFile)
-    return epochForFileTimesEntry(entry.name, entry.time)
-  }, [fileTimes, selectedFile])
+  const { origin, items } = timeline
+  const committed = useMemo(() => series
+    .map(row => ({ t: relativeMillis(row.Time, origin), row }))
+    .filter(p => inRange(p.t, view)), [series, origin, view])
+  const visible = items.filter(item => inRange(item.t, view))
+  const selected = visible.find(item => item.name === selectedFile)
 
   return (
     <div className="panel param-plots-panel">
-      <div className="panel-title">Fit series</div>
+      <div className="fit-heading">
+        <div className="panel-title">Fit series</div>
+        {excludedDates > 0 && (
+          <span title="Rows on other UTC dates are excluded from plots and interpolation. The CSV is unchanged.">
+            {excludedDates} {excludedDates === 1 ? 'row' : 'rows'} from other dates
+          </span>
+        )}
+      </div>
       {PLOTS.map(({ key, label }) => (
         <MiniPlot
           key={key}
           label={label}
-          committed={committedByKey[key]}
-          header={headerByKey[key]}
-          current={selectedEpoch !== null ? { t: selectedEpoch, v: current[key] } : null}
+          origin={origin}
+          view={view}
+          committed={committed.map(({ t, row }) => ({ t, v: row[key] }))}
+          header={visible.flatMap(({ t, params }) => {
+            const v = params[key]
+            return typeof v === 'number' && Number.isFinite(v) ? [{ t, v }] : []
+          })}
+          current={selected && Number.isFinite(current[key]) ? { t: selected.t, v: current[key] } : null}
         />
       ))}
       <div className="mini-plot-legend">

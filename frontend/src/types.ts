@@ -27,6 +27,7 @@ export type SpatialExtent = {
 }
 
 export type MultiChannelData = {
+  solarRadiusArcsec?: number | null
   channels: ChannelMeta[]
   contours: ChannelContour[]
   spatialExtent: SpatialExtent
@@ -43,29 +44,3 @@ export type ChannelRange = {
   start: number
   end: number
 }
-
-export type DataFileList = {
-  files: string[]
-}
-
-export type DataRootInfo = {
-  dataRoot: string
-}
-
-export type OutputFileInfo = {
-  outputFile: string
-}
-
-export type LoadParamsResponse =
-  | { found: false }
-  | {
-      found: true
-      px0: number
-      py0: number
-      px1: number
-      py1: number
-    }
-
-
-
-

@@ -1,129 +1,47 @@
-# Contour alignment SPA
+# Contour alignment frontend
 
-Single-page React + TypeScript application for visualising multi-channel
-contours and interactively aligning them across frequency.
+The React and TypeScript app displays D3 contours for selected channels of an OVRO-LWA HDF5 cube. The [user guide](../README.md) covers the fitting workflow and CSV format.
 
 ## Development
 
+Start the Python backend from the project root.
+
+```bash
+python starter.py --no-browser
+```
+
+In a second terminal, start Vite.
+
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-The dev server will start on the default Vite port (usually `5173`). The app
-expects the backend API to be available under `/api`.
+Open the URL printed by Vite, normally `http://localhost:5173`. Vite proxies `/api` to `http://127.0.0.1:8989`. If the backend uses another port, run e.g. `BACKEND_URL=http://127.0.0.1:8080 npm run dev`.
 
-## Backend API
+## Data flow
 
-The frontend calls:
+- Each tab stores its selected folder and CSV in session storage. Requests carry the URL-encoded paths in `X-Data-Root` and `X-Output-File`. Empty headers select server defaults. API clients without these headers can use the path-setting endpoints with a cookie jar.
+- `GET /api/workspace` returns the resolved paths, file metadata and the effective CSV series for that selection. The backend resolves UTC keys and duplicate rows. The UI compares full timestamp strings and uses relative times for interpolation and plot positions. The timeline and plots share a window bounded by the earliest and latest observations. Interpolation uses the observed UTC dates regardless of zoom.
+- The [contour API](CONTOUR_API.md) supplies channel metadata and the requested contour paths. The server caches the most recently decoded cube for the channel list, contours and automatic fit. Replacing or modifying the file invalidates its cache entry.
+- P0 ranges from −2e19 to 2e19 arcsec Hz² per axis. P1 ranges from −3000 to 3000 arcsec. Rendering subtracts the apparent displacement from each point. Only Commit saves working values to disk.
 
-- `GET /api/contours`
+## Production bundle
 
-The JSON contract is documented in `CONTOUR_API.md`. In short, the backend
-should:
-
-- Read FITS/HDF5 data.
-- Use the FITS header to derive x/y ranges and physical coordinates.
-- Precompute contour polygons per channel and level.
-- Return a `MultiChannelData` object matching the TypeScript types in
-  `src/types.ts`.
-
-## Controls
-
-- **Control P0 joystick**
-  - Controls `Px0` and `Py0` over the range ~`[-2e19, 2e19]` on each axis.
-  - Influences a \(1 / f^2\) term so it has strong frequency-dependent impact.
-- **Control P1 joystick**
-  - Controls `Px1` and `Py1` over the range `[-1500, 1500]`.
-  - Acts as a frequency-independent offset.
-- **Control pad (bottom)**
-  - `Contour level`: which contour level index/value to render.
-  - `Channel range`: inclusive start/end channel indices.
-  - `Channel cadence`: step size when sampling channels to draw (e.g. `5`
-    means every 5th channel).
-
-For each channel with centre frequency `freqHz`, the frontend computes
-frequency-dependent offsets:
-
-- `x_offset = px0 * (1 / freqHz^2) + px1`
-- `y_offset = py0 * (1 / freqHz^2) + py1`
-
-Every contour point \((x, y)\) is shifted to \((x - x_\text{offset},
-y - y_\text{offset})\) before rendering with D3, undoing the apparent refraction offset. Moving P0 and P1 smoothly
-updates all contours in the visible channel range so you can visually align
-structures across frequency.
-
-# React + TypeScript + Vite
-
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
-
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+npm run lint
+npm run build
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+Keep the rebuilt `dist/` directory with source changes. The Python backend serves it directly so end users can run the app without Node.js.
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+## Browser regression check
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+With the Python backend running, use a separate Playwright CLI browser from the repository root. The test opens a tab with synthetic API responses and checks channel selection, fractional timestamps, mixed-date tables, synchronized zoom and pan, interpolation, late auto-fit results and folder changes.
+
+```bash
+npx --yes --package @playwright/cli playwright-cli -s=refra-test open http://127.0.0.1:8989
+npx --yes --package @playwright/cli playwright-cli -s=refra-test run-code --filename=scripts_test/browser_checks.js
+npx --yes --package @playwright/cli playwright-cli -s=refra-test close
 ```

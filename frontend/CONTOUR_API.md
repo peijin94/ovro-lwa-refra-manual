@@ -3,19 +3,23 @@
 The frontend expects a JSON API exposed by the Python backend that provides
 multi-channel contour data derived from FITS/HDF5 inputs.
 
-## Endpoint
+## Endpoints
 
-- `GET /api/contours`
+1. `GET /api/channel-list?filename=...` returns `channels` for the entire cube. Each channel includes its original zero-based index, frequency in Hz and SNR. SNR is the peak divided by the RMS of the last 10% of rows and columns, or `null` when undefined.
+2. The UI applies the inclusive index range, optional SNR > 10 filter and cadence in that order. Cadence counts the remaining channels, starting at the first one.
+3. `GET /api/contours?filename=...&contour_value=200000&value_power_index=-0.1&channels=28,33,38` computes contours for the unique requested indices in order. An empty `channels` list selects none. If the parameter is omitted, the first `max_channels` channels are used (default 128). The renderer draws every returned path.
 
-The endpoint should return a JSON body of the form:
+The contour response has this form.
 
 ```json
 {
+  "solarRadiusArcsec": 971.15,
   "channels": [
     {
       "id": "ch0001",
       "index": 0,
-      "freqHz": 5.0e7
+      "freqHz": 5.0e7,
+      "snr": 30.5
     }
   ],
   "contours": [
@@ -39,7 +43,8 @@ The endpoint should return a JSON body of the form:
 
 ### Field definitions
 
-- `channels`: one entry per channel
+- `solarRadiusArcsec` gives the apparent optical radius from `RSUN_OBS` in arcseconds. It is `null` if missing, nonfinite or nonpositive. The viewer falls back to 960″. The dotted limb and zero axes remain fixed in sky coordinates.
+- `channels`: one entry per requested channel
   - `id`: unique channel identifier string (referenced by `channelId`).
   - `index`: integer index (0-based) in frequency order.
   - `freqHz`: channel center frequency in Hz (typically 20–80 × 10^6).
@@ -63,7 +68,7 @@ according to:
 - `x_offset = px0 * (1 / freqHz^2) + px1`
 - `y_offset = py0 * (1 / freqHz^2) + py1`
 
-The app then renders contours using `(x + x_offset, y + y_offset)`. The P0
+The coefficients describe the apparent displacement of the Sun. The app renders each corrected point at `(x - x_offset, y - y_offset)`. The P0
 joystick controls `px0` and `py0` (large range ~[-2e19, 2e19]) and the P1
 joystick controls `px1` and `py1` (range ~[-3000, 3000]).
 

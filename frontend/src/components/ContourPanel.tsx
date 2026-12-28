@@ -1,14 +1,11 @@
 import { useEffect, useMemo, useRef } from 'react'
 import * as d3 from 'd3'
-import type { ChannelRange, MultiChannelData, Params } from '../types'
+import type { MultiChannelData, Params } from '../types'
 
 type ContourPanelProps = {
   data: MultiChannelData
   params: Params
-  channelRange: ChannelRange
-  channelCadence: number
   drawSun: boolean
-  snrFilter: boolean
 }
 
 function jetColor(t: number): string {
@@ -24,32 +21,19 @@ function jetColor(t: number): string {
 export function ContourPanel({
   data,
   params,
-  channelRange,
-  channelCadence,
   drawSun,
-  snrFilter,
 }: ContourPanelProps) {
   const svgRef = useRef<SVGSVGElement | null>(null)
 
   const selectedContours = useMemo(() => {
     const { px0, py0, px1, py1 } = params
 
-    const channelsInRange = data.channels.filter((ch) => {
-      if (ch.index < channelRange.start || ch.index > channelRange.end) return false
-      if (!snrFilter) return true
-      return typeof ch.snr === 'number' && Number.isFinite(ch.snr) && ch.snr > 10
-    })
-
-    const sampledChannels = channelsInRange.filter((_, idx) => idx % Math.max(1, channelCadence) === 0)
-
     const items: {
       channelIndex: number
-      freqHz: number
-      colorKey: number
       points: { x: number; y: number }[]
     }[] = []
 
-    for (const ch of sampledChannels) {
+    for (const ch of data.channels) {
       const contoursForChannel = data.contours.filter((c) => c.channelId === ch.id)
 
       const invF2 = 1 / (ch.freqHz * ch.freqHz)
@@ -66,15 +50,13 @@ export function ContourPanel({
         }))
         items.push({
           channelIndex: ch.index,
-          freqHz: ch.freqHz,
-          colorKey: ch.index,
           points: shiftedPoints,
         })
       }
     }
 
     return items
-  }, [data, params, channelRange, channelCadence, snrFilter])
+  }, [data, params])
 
   useEffect(() => {
     const svgEl = svgRef.current
@@ -147,18 +129,32 @@ export function ContourPanel({
       .data(selectedContours)
       .enter()
       .append('path')
+      .attr('data-channel', (d) => d.channelIndex)
       .attr('d', (d) => line(d.points) ?? '')
       .attr('fill', 'none')
       .attr('stroke', (d) => channelToColor.get(d.channelIndex) ?? '#22d3ee')
       .attr('stroke-width', 1.2)
       .attr('opacity', 0.9)
 
-    // Optional solar disk at 1 R_sun = 960 arcsec.
+    // Solar references stay in sky coordinates as the contours move.
     if (drawSun) {
-      const sunGroup = svg.append('g')
+      const sunGroup = svg.append('g').attr('class', 'solar-guides').attr('pointer-events', 'none')
       const cx = xScale(0)
       const cy = yScale(0)
-      const r = Math.abs(xScale(960) - xScale(0))
+      const r = Math.abs(xScale(data.solarRadiusArcsec ?? 960) - cx)
+      const [left, right] = xScale.range()
+      const [bottom, top] = yScale.range()
+      for (const [x1, y1, x2, y2] of [
+        [cx, bottom, cx, top],
+        [left, cy, right, cy],
+      ]) {
+        sunGroup.append('line')
+          .attr('x1', x1).attr('y1', y1)
+          .attr('x2', x2).attr('y2', y2)
+          .attr('stroke', '#e2e8f0')
+          .attr('stroke-opacity', 0.65)
+          .attr('stroke-width', 1)
+      }
       sunGroup
         .append('circle')
         .attr('cx', cx)
@@ -166,11 +162,11 @@ export function ContourPanel({
         .attr('r', r)
         .attr('fill', 'none')
         .attr('stroke', '#ffffff')
-        .attr('stroke-width', 1)
-        .attr('stroke-dasharray', '4,4')
-        .attr('opacity', 0.9)
+        .attr('stroke-width', 1.6)
+        .attr('stroke-linecap', 'round')
+        .attr('stroke-dasharray', '0.1,4')
     }
-  }, [selectedContours, drawSun])
+  }, [selectedContours, drawSun, data.solarRadiusArcsec])
 
   return (
     <div className="panel">

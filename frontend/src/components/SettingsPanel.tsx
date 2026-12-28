@@ -128,7 +128,10 @@ export function SettingsPanel({
           </div>
         </div>
         <div className="control-field">
-          <label htmlFor="draw-sun">
+          <label
+            htmlFor="draw-sun"
+            title="Show the zero axes and dotted optical limb. Bright emission near or beyond the limb can pull the contour centroid away from the disk center."
+          >
             <input
               id="draw-sun"
               type="checkbox"

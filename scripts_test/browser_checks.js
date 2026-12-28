@@ -1,0 +1,145 @@
+// Run with playwright-cli against the built app. All API responses in this tab
+// are synthetic, so this check needs no HDF data and never writes corrections.
+async page => {
+  const tab = await page.context().newPage()
+  const files = ['1', '1000001', '1000002'].map((fraction, i) => ({
+    name: 'frame' + i + '.hdf',
+    time: '2024-11-21T18:38:06.' + fraction,
+    params: {},
+  }))
+  const rows = [0, 2].map(i => ({ Time: files[i].time, px0: 10 + 10*i, py0: 0, px1: 0, py1: 0 }))
+  // A shared CSV can cover an entirely different observation as well.
+  rows.unshift({ ...rows[0], Time: '2023-01-01T12:00:00', px0: 1e19 })
+  const dense = Array.from({ length: 41 }, (_, i) => ({
+    name: 'dense' + i + '.hdf',
+    time: '2026-05-14T18:35:' + String(i).padStart(2, '0'),
+    params: { px0: i * 2 },
+  }))
+  let release
+  const delayed = new Promise(resolve => { release = resolve })
+  await tab.route('**/api/**', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const dataRoot = decodeURIComponent(request.headers()['x-data-root'] || '/first')
+    const channels = Array.from({ length: dataRoot === '/first' ? 30 : 10 }, (_, index) => ({
+      id: 'ch' + index, index, freqHz: 5e7, snr: index === 7 ? 1 : 50,
+    }))
+    switch (url.pathname) {
+      case '/api/workspace':
+        if (dataRoot === '/single') {
+          return route.fulfill({ json: {
+            dataRoot, outputFile: '/test.csv', files: [dense[1]], rows: [rows[0]],
+          } })
+        }
+        if (dataRoot === '/dense') {
+          const points = dense.filter((_, i) => i % 5 === 0)
+            .map((f, i) => ({ ...rows[1], Time: f.time, px0: 10 * i }))
+          return route.fulfill({ json: { dataRoot, outputFile: '/test.csv', files: dense, rows: [rows[0], ...points] } })
+        }
+        return route.fulfill({ json: { dataRoot, outputFile: '/test.csv', files, rows } })
+      case '/api/channel-list':
+        return route.fulfill({ json: { channels } })
+      case '/api/contours': {
+        const selected = url.searchParams.get('channels').split(',').map(i => channels[Number(i)])
+        const contours = selected.map(ch => ({
+          channelId: ch.id, level: 200000, points: [{ x: 0, y: 0 }, { x: 50, y: 100 }],
+        }))
+        return route.fulfill({ json: { channels: selected, contours, solarRadiusArcsec: 972 } })
+      }
+      case '/api/auto-fit':
+        await delayed
+        return route.fulfill({ json: { px0: 999, py0: 999, px1: 999, py1: 999 } })
+      default:
+        return route.abort()
+    }
+  })
+  const check = (ok, message) => { if (!ok) throw Error(message) }
+  try {
+    await tab.goto(page.url())
+    const paths = tab.locator('.contour-svg path')
+    const px = tab.locator('.param-inputs input').first()
+    const indices = () => paths.evaluateAll(ps => ps.map(p => p.dataset.channel).join(','))
+    await paths.first().waitFor()
+    check(await indices() === '6,12,17,22,27', 'Range, SNR or cadence applied incorrectly')
+    const guides = tab.locator('.solar-guides')
+    const aligned = await guides.evaluate(group => {
+      const [vertical, horizontal] = group.querySelectorAll('line')
+      const circle = group.querySelector('circle')
+      const value = (el, key) => el[key].baseVal.value
+      const span = value(horizontal, 'x2') - value(horizontal, 'x1')
+      return ['x1', 'x2'].every(key => value(vertical, key) === value(circle, 'cx'))
+        && ['y1', 'y2'].every(key => value(horizontal, key) === value(circle, 'cy'))
+        && Math.abs(value(circle, 'r') - 972 * span / 12000) < 0.001
+        && circle.hasAttribute('stroke-dasharray')
+    })
+    check(aligned, 'Solar guides do not match the origin and observation radius')
+    await tab.getByLabel('Draw Sun R⊙').uncheck()
+    await guides.waitFor({ state: 'detached' })
+    await tab.getByLabel('Draw Sun R⊙').check()
+    await guides.waitFor()
+    const positions = await tab.locator('.timeline-block').evaluateAll(bs => bs.map(b => b.style.left))
+    check(new Set(positions).size === 3, 'Fractional observation times collapsed')
+    const plot = tab.locator('.mini-plot-svg').first()
+    const committed = plot.locator('circle[fill="#10b981"]')
+    check(await committed.count() === 2, 'Unrelated CSV date compressed the fit series')
+    const xs = await committed.evaluateAll(cs => cs.map(c => c.cx.baseVal.value))
+    check(Math.abs(xs[1] - xs[0]) > 200, 'Fit series does not use the full observation range')
+    const started = tab.waitForRequest('**/api/auto-fit')
+    await tab.getByRole('button', { name: 'Auto', exact: true }).click()
+    await started
+    await tab.getByTitle('Next file').click()
+    release()
+    await tab.getByLabel('Interpolate').check()
+    await tab.waitForLoadState('networkidle')
+    check(Math.abs(Number(await px.inputValue()) - 20) < 0.0001, 'Stale fit or bad interpolation')
+    const root = tab.getByLabel('Data folder', { exact: true })
+    await root.fill('/second')
+    await root.press('Enter')
+    await tab.locator('.contour-svg path[data-channel="2"]').waitFor()
+    check(await indices() === '2,8', 'Stale contours after switching folders')
+    await root.fill('/dense')
+    await root.press('Enter')
+    const track = tab.locator('.timeline-track')
+    const blocks = tab.locator('.timeline-block')
+    const file = tab.getByLabel('Data file', { exact: true })
+    await tab.getByTitle(/dense40\.hdf/).waitFor()
+    await tab.getByRole('button', { name: 'Zoom in', exact: true }).click()
+    check(await blocks.count() === 21 && await committed.count() === 5, 'Zoom did not synchronize plots')
+    check(await plot.locator('path').count() === 21, 'Header markers did not zoom')
+    const pan = tab.getByRole('slider', { name: 'Timeline position' })
+    await pan.press('End')
+    check((await blocks.first().getAttribute('title')).startsWith('dense20.hdf'), 'Slider did not pan')
+    check(await file.inputValue() === 'dense0.hdf', 'Sliding changed the active file')
+    check(await plot.locator('circle[fill="#22d3ee"]').count() === 0, 'Offscreen working value changed axis')
+    await track.scrollIntoViewIfNeeded()
+    const box = await track.boundingBox()
+    const x = box.x + box.width / 2
+    const y = box.y + 24
+    await tab.mouse.move(x, y)
+    await tab.mouse.down()
+    await tab.mouse.move(x + box.width / 4, y, { steps: 5 })
+    await tab.mouse.up()
+    check(await file.inputValue() === 'dense0.hdf' && Number(await pan.inputValue()) < Number(await pan.getAttribute('max')), 'Drag selected a frame or failed to pan')
+    await tab.mouse.wheel(0, -150)
+    await tab.waitForFunction(() => document.querySelectorAll('.timeline-block').length < 21)
+    await blocks.nth(1).click()
+    check(await file.inputValue() !== 'dense0.hdf', 'Click after panning was ignored')
+    await file.selectOption('dense40.hdf')
+    await tab.locator('.timeline-block.selected').waitFor()
+    check(await blocks.count() < 21, 'Changing frames reset the zoom')
+    await tab.getByRole('button', { name: 'Show full timeline' }).click()
+    check(await blocks.count() === 41 && await committed.count() === 9, 'Full range reset failed')
+    await tab.getByRole('button', { name: 'Zoom in', exact: true }).click()
+    await root.fill('/single')
+    await root.press('Enter')
+    await track.getByTitle(/dense1\.hdf/).waitFor()
+    check(await blocks.count() === 1 && await blocks.first().evaluate(b => b.style.left === '50%'),
+      'Single observation not centered after folder switch')
+    check(await committed.count() === 0 && Number(await px.inputValue()) === 0,
+      'An unrelated observing date was plotted or used for interpolation')
+    return 'Channels, guides, fractional and mixed dates, interpolation, timeline navigation, zoom and pan passed'
+  } finally {
+    release()
+    await tab.close()
+  }
+}

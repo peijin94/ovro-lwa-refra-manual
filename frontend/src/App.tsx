@@ -1,26 +1,11 @@
-import { useEffect, useState } from 'react'
-import {
-  autoFit,
-  commitParams,
-  fetchCommittedTimes,
-  fetchDataFiles,
-  fetchDataRoot,
-  fetchChannelList,
-  fetchFileTimes,
-  fetchMultiChannelData,
-  fetchOutputFile,
-  fetchParamSeries,
-  setDataRoot as setDataRootApi,
-  setOutputFile,
-  uncommit,
-  updateAllHeaders,
-  updateHeader,
-} from './api'
-import type { FileTimeInfo, ParamSeriesRow } from './api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createApi, rememberPaths, storedPaths } from './api'
+import type { Api, ParamSeriesRow, Paths, Workspace } from './api'
 import type { ChannelMeta, ChannelRange, MultiChannelData, Params } from './types'
 import { interpolateSeries } from './interp'
 import type { InterpMethod } from './interp'
-import { epochFromCsvTime, epochFromFilename } from './time'
+import { inRange, makeTimeline, originMillis, relativeMillis, timeWindow } from './time'
+import type { TimeRange } from './time'
 import { ContourPanel } from './components/ContourPanel'
 import { ControlPadPanel } from './components/ControlPadPanel'
 import { CsvBrowser } from './components/CsvBrowser'
@@ -30,421 +15,295 @@ import { ParamPlots } from './components/ParamPlots'
 import { TimelinePanel } from './components/TimelinePanel'
 import './App.css'
 
-const DEFAULT_PARAMS: Params = {
-  px0: 0,
-  py0: 0,
-  px1: 0,
-  py1: 0,
-}
-
-const DEFAULT_CHANNEL_RANGE: ChannelRange = {
-  start: 0,
-  end: 0,
-}
-
-const DEFAULT_CONTOUR_VALUE = 2e5
-const DEFAULT_VALUE_POWER_INDEX = -0.1
-const DEFAULT_CHANNEL_CADENCE = 5
-
-const EMPTY_MULTI_CHANNEL_DATA: MultiChannelData = {
+const EMPTY_DATA: MultiChannelData = {
   channels: [],
   contours: [],
   spatialExtent: { xMin: 0, xMax: 0, yMin: 0, yMax: 0 },
 }
+const DEFAULT_PARAMS: Params = { px0: 0, py0: 0, px1: 0, py1: 0 }
 
-const INTERP_KEYS = ['px0', 'py0', 'px1', 'py1'] as const
+function frameParams(rows: ParamSeriesRow[], time: string | null, method: InterpMethod | null): Params {
+  if (!time) return DEFAULT_PARAMS
+  const row = rows.find((item) => item.Time === time)
+  if (row) return { px0: row.px0, py0: row.py0, px1: row.px1, py1: row.py1 }
+  if (!method) return DEFAULT_PARAMS
+  const origin = originMillis(time)
+  const epoch = relativeMillis(time, origin)
+  const result = { ...DEFAULT_PARAMS }
+  for (const key of ['px0', 'py0', 'px1', 'py1'] as const) {
+    const points = rows.map((item) => ({ t: relativeMillis(item.Time, origin), v: item[key] }))
+    const v = interpolateSeries(points, epoch, method)
+    if (v === null || !Number.isFinite(v)) return DEFAULT_PARAMS
+    result[key] = v
+  }
+  return result
+}
 
 function App() {
-  const [data, setData] = useState<MultiChannelData | null>(null)
-
-  const [availableFiles, setAvailableFiles] = useState<string[]>([])
-  const [fileTimes, setFileTimes] = useState<FileTimeInfo[]>([])
-  const [committedTimes, setCommittedTimes] = useState<string[]>([])
-  const [paramSeries, setParamSeries] = useState<ParamSeriesRow[]>([])
+  const [workspace, setWorkspace] = useState<Workspace>({
+    dataRoot: '', outputFile: '', files: [], rows: [],
+  })
+  const { dataRoot: appliedDataRoot, outputFile, files: fileTimes, rows: paramSeries } = workspace
+  const api = useMemo(() => createApi({ dataRoot: appliedDataRoot, outputFile }), [appliedDataRoot, outputFile])
+  const [dataRoot, setDataRoot] = useState('')
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
-  const [dataRoot, setDataRoot] = useState<string>('')
-  const [appliedDataRoot, setAppliedDataRoot] = useState<string>('')
-  const [outputFile, setOutputFileState] = useState<string>('')
+  const [zoom, setZoom] = useState<TimeRange | null>(null)
+  const [busy, setBusy] = useState(true)
   const [csvBrowserOpen, setCsvBrowserOpen] = useState(false)
   const [autoRunning, setAutoRunning] = useState(false)
+  const autoRequest = useRef<AbortController | null>(null)
   const [interpOn, setInterpOn] = useState(false)
   const [interpMethod, setInterpMethod] = useState<InterpMethod>('linear')
+  const [working, setWorking] = useState<Params | null>(null)
+  const [contourValue, setContourValue] = useState(2e5)
+  const [valuePowerIndex, setValuePowerIndex] = useState(-0.1)
+  const [channelRange, setChannelRange] = useState<ChannelRange>({ start: 0, end: 0 })
+  const [channelCadence, setChannelCadence] = useState(5)
+  const [drawSun, setDrawSun] = useState(true)
+  const [snrFilter, setSnrFilter] = useState(true)
+  const [catalog, setCatalog] = useState<{ api: Api; file: string; channels: ChannelMeta[] } | null>(null)
+  const channelCatalog = catalog?.api === api && catalog.file === selectedFile ? catalog.channels : EMPTY_DATA.channels
+  const [contourData, setContourData] = useState(EMPTY_DATA)
 
-  const [params, setParams] = useState<Params>(DEFAULT_PARAMS)
-  const [contourValue, setContourValue] = useState<number>(DEFAULT_CONTOUR_VALUE)
-  const [valuePowerIndex, setValuePowerIndex] = useState<number>(DEFAULT_VALUE_POWER_INDEX)
-  const [channelRange, setChannelRange] = useState<ChannelRange>(DEFAULT_CHANNEL_RANGE)
-  const [channelCadence, setChannelCadence] = useState<number>(DEFAULT_CHANNEL_CADENCE)
-  const [drawSun, setDrawSun] = useState<boolean>(true)
-  const [snrFilter, setSnrFilter] = useState<boolean>(true)
-  const [channelCatalog, setChannelCatalog] = useState<ChannelMeta[]>([])
-  const [catalogFile, setCatalogFile] = useState<string | null>(null)
-
+  const availableFiles = useMemo(() => fileTimes.map((file) => file.name), [fileTimes])
+  const timeline = useMemo(() => makeTimeline(fileTimes, paramSeries), [fileTimes, paramSeries])
+  const view = zoom ? timeWindow(timeline, zoom.start, zoom.end - zoom.start) : timeline
+  // Keep interpolation independent of zoom. A fit from another observing date
+  // in the same CSV must not become a spline knot or a clamped endpoint.
+  const fits = useMemo(() => {
+    const dates = new Set(timeline.items.map(item => item.time.slice(0, 10)))
+    return dates.size ? paramSeries.filter(row => dates.has(row.Time.slice(0, 10))) : paramSeries
+  }, [timeline, paramSeries])
+  const committedTimes = useMemo(() => new Set(fits.map(row => row.Time)), [fits])
   const currentIndex = selectedFile ? availableFiles.indexOf(selectedFile) : -1
+  const currentTime = fileTimes[currentIndex]?.time ?? null
   const hasPrevFile = currentIndex > 0
   const hasNextFile = currentIndex >= 0 && currentIndex < availableFiles.length - 1
+  const params = working ?? frameParams(fits, currentTime, interpOn ? interpMethod : null)
 
-  const goPrevFile = () => {
-    if (!hasPrevFile) return
-    setSelectedFile(availableFiles[currentIndex - 1])
-  }
+  const cancelAuto = useCallback(() => {
+    autoRequest.current?.abort()
+    autoRequest.current = null
+    setAutoRunning(false)
+  }, [])
 
-  const goNextFile = () => {
-    if (!hasNextFile) return
-    setSelectedFile(availableFiles[currentIndex + 1])
-  }
+  const selectFile = useCallback((name: string | null) => {
+    cancelAuto()
+    setWorking(null)
+    setSelectedFile(name)
+    const item = timeline.items.find(f => f.name === name)
+    if (item) setZoom(prev => {
+      if (!prev || inRange(item.t, prev)) return prev
+      const span = prev.end - prev.start
+      return timeWindow(timeline, item.t - span / 2, span)
+    })
+  }, [cancelAuto, timeline])
 
-  // Load list of available HDF files once on mount.
   useEffect(() => {
-    let cancelled = false
-    ;(async () => {
+    const controller = new AbortController()
+    const saved = storedPaths()
+    const load = async () => {
       try {
-        const [root, files, outfile, times, committed, series] = await Promise.all([
-          fetchDataRoot(),
-          fetchDataFiles(),
-          fetchOutputFile(),
-          fetchFileTimes().catch((): FileTimeInfo[] => []),
-          fetchCommittedTimes().catch((): string[] => []),
-          fetchParamSeries().catch((): ParamSeriesRow[] => []),
-        ])
-        if (cancelled) return
-        setDataRoot(root)
-        setAppliedDataRoot(root)
-        setOutputFileState(outfile)
-        setAvailableFiles(files)
-        setFileTimes(times)
-        setCommittedTimes(committed)
-        setParamSeries(series)
-        if (files.length > 0) {
-          setSelectedFile(files[0])
-        }
-      } catch {
-        if (cancelled) return
-        window.alert('Failed to load initial data files. Check that the backend is running.')
+        const initial = await createApi(saved).workspace(controller.signal)
+        if (controller.signal.aborted) return
+        setWorkspace(initial)
+        setDataRoot(initial.dataRoot)
+        setSelectedFile(initial.files[0]?.name ?? null)
+      } catch (err) {
+        if (controller.signal.aborted) return
+        rememberPaths({ dataRoot: '', outputFile: '' })
+        window.alert(`Could not load the workspace. Reload to retry with server defaults. ${err}`)
+      } finally {
+        if (!controller.signal.aborted) setBusy(false)
       }
-    })()
-
+    }
+    void load()
     return () => {
-      cancelled = true
+      controller.abort()
+      autoRequest.current?.abort()
     }
   }, [])
 
-  // Load channel metadata for the current file, then reset the channel range.
+  // The API is bound to the directory and CSV. Even an identical basename
+  // must load a fresh catalog when the user changes the data directory.
   useEffect(() => {
-    if (!selectedFile) {
-      setChannelCatalog([])
-      setCatalogFile(null)
-      setData(null)
-      return
-    }
-
-    let cancelled = false
-    setCatalogFile(null)
-    setData(null)
-    ;(async () => {
-      try {
-        const channels = await fetchChannelList(selectedFile)
-        if (cancelled) return
-        setChannelCatalog(channels)
-        setCatalogFile(selectedFile)
-        if (channels.length > 0) {
-          setChannelRange({
-            start: Math.floor(0.2 * channels.length),
-            end: channels.length - 1,
-          })
-        }
-      } catch {
-        if (cancelled) return
-        window.alert('Failed to load channel list for this file.')
-      }
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [selectedFile])
-
-  // Request contours only for the channels currently selected by range, cadence, and SNR.
-  useEffect(() => {
-    if (!selectedFile || catalogFile !== selectedFile) {
-      return
-    }
-
-    const inRange = channelCatalog.filter((ch) => {
-      if (ch.index < channelRange.start || ch.index > channelRange.end) return false
-      if (!snrFilter) return true
-      return typeof ch.snr === 'number' && Number.isFinite(ch.snr) && ch.snr > 10
+    setCatalog(null)
+    setContourData(EMPTY_DATA)
+    if (!selectedFile) return
+    const controller = new AbortController()
+    const { signal } = controller
+    api.channels(selectedFile, signal).then(({ channels }) => {
+      if (signal.aborted) return
+      setCatalog({ api, file: selectedFile, channels })
+      setChannelRange({ start: Math.floor(0.2 * channels.length), end: Math.max(0, channels.length - 1) })
+    }).catch((err) => {
+      if (!signal.aborted) window.alert(`Failed to load channels. ${err}`)
     })
-    const selected = inRange.filter((_, idx) => idx % Math.max(1, channelCadence) === 0)
-    const indices = selected.map((ch) => ch.index)
+    return () => controller.abort()
+  }, [api, selectedFile])
 
-    let cancelled = false
-    ;(async () => {
-      try {
-        const result = await fetchMultiChannelData(
-          selectedFile,
-          contourValue,
-          valuePowerIndex,
-          indices,
-        )
-        if (cancelled) return
-        setData(result)
-      } catch {
-        if (cancelled) return
-        window.alert('Failed to load contour data for this file.')
-      }
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [
-    selectedFile,
-    catalogFile,
-    channelCatalog,
-    contourValue,
-    valuePowerIndex,
-    channelRange,
-    channelCadence,
-    snrFilter,
-  ])
-
-  // When a CSV row exists for the current file, load those coefficients into
-  // the working controls so the contours follow the selected table.
   useEffect(() => {
-    if (!selectedFile || paramSeries.length === 0) return
-    const entry = fileTimes.find((e) => e.name === selectedFile)
-    let epoch: number | null = null
-    if (entry?.time) {
-      epoch = epochFromCsvTime(entry.time)
-    }
-    if (epoch === null) {
-      epoch = epochFromFilename(selectedFile)
-    }
-    if (epoch === null) return
-    const row = paramSeries.find((item) => epochFromCsvTime(item.Time) === epoch)
-    if (!row) return
-    setParams({ px0: row.px0, py0: row.py0, px1: row.px1, py1: row.py1 })
-  }, [selectedFile, paramSeries, fileTimes])
+    setContourData(EMPTY_DATA)
+    if (!selectedFile || !channelCatalog.length) return
+    const indices = channelCatalog
+      .filter((ch) => ch.index >= channelRange.start && ch.index <= channelRange.end)
+      .filter((ch) => !snrFilter || (ch.snr ?? 0) > 10)
+      .filter((_, i) => i % channelCadence === 0)
+      .map((ch) => ch.index)
+    if (!indices.length) return
+    const controller = new AbortController()
+    const { signal } = controller
+    api.contours(selectedFile, contourValue, valuePowerIndex, indices, signal).then((data) => {
+      if (!signal.aborted) setContourData(data)
+    }).catch((err) => {
+      if (!signal.aborted) window.alert(`Failed to load contours. ${err}`)
+    })
+    return () => controller.abort()
+  }, [api, selectedFile, channelCatalog, contourValue, valuePowerIndex, channelRange, channelCadence, snrFilter])
 
-  // When interpolation is on, snap the working params to the interpolated
-  // committed series whenever a frame without its own commit loads.
-  useEffect(() => {
-    if (!interpOn || !selectedFile) return
-    const entry = fileTimes.find((e) => e.name === selectedFile)
-    let epoch: number | null = null
-    if (entry?.time) {
-      epoch = epochFromCsvTime(entry.time)
-    }
-    if (epoch === null) {
-      epoch = epochFromFilename(selectedFile)
-    }
-    if (epoch === null || paramSeries.length === 0) return
-    const committedEpochs = new Set<number>()
-    for (const t of committedTimes) {
-      const e = epochFromCsvTime(t)
-      if (e !== null) committedEpochs.add(e)
-    }
-    if (committedEpochs.has(epoch)) return
-    const next: Params = { ...params }
-    for (const key of INTERP_KEYS) {
-      const points = paramSeries.flatMap((row) => {
-        const t = epochFromCsvTime(row.Time)
-        return t === null || !Number.isFinite(row[key]) ? [] : [{ t, v: row[key] }]
-      })
-      const v = interpolateSeries(points, epoch, interpMethod)
-      if (v === null || !Number.isFinite(v)) return
-      next[key] = v
-    }
-    setParams(next)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interpOn, interpMethod, selectedFile, paramSeries, fileTimes, committedTimes])
-
-  const refreshCommitState = async () => {
+  const switchWorkspace = async (paths: Paths) => {
+    if (busy) return
+    cancelAuto()
+    setBusy(true)
     try {
-      const [committed, series] = await Promise.all([
-        fetchCommittedTimes(),
-        fetchParamSeries(),
-      ])
-      setCommittedTimes(committed)
-      setParamSeries(series)
-    } catch {
-      // Commit state refresh is best-effort; values stay visible on next load.
-    }
-  }
-
-  const refreshFileTimes = async () => {
-    try {
-      setFileTimes(await fetchFileTimes())
-    } catch {
-      // Keep showing the previous header state.
-    }
-  }
-
-  const handlePickCsvFile = async (path: string) => {
-    setCsvBrowserOpen(false)
-    try {
-      const updated = await setOutputFile(path)
-      setOutputFileState(updated)
-      const [committed, series] = await Promise.all([
-        fetchCommittedTimes(),
-        fetchParamSeries(),
-      ])
-      setCommittedTimes(committed)
-      setParamSeries(series)
-      if (series.length === 0) {
+      const next = await createApi(paths).workspace()
+      rememberPaths(next)
+      setWorkspace(next)
+      setDataRoot(next.dataRoot)
+      const keepFile = next.dataRoot === appliedDataRoot && next.files.some((f) => f.name === selectedFile)
+      selectFile(keepFile ? selectedFile : next.files[0]?.name ?? null)
+      if (!keepFile) setZoom(null)
+      if (next.outputFile !== outputFile && !next.rows.length) {
         window.alert('Selected CSV has no valid px0/py0 points to load.')
       }
-    } catch {
-      window.alert('Failed to use selected CSV file.')
-    }
-  }
-
-  const handleCommit = async () => {
-    if (!selectedFile) return
-    try {
-      await commitParams(params, selectedFile)
-      await refreshCommitState()
-    } catch {
-      window.alert('Failed to commit parameters.')
-    }
-  }
-
-  const handleUncommit = async () => {
-    if (!selectedFile) return
-    if (!window.confirm(`Remove the committed row for ${selectedFile}?`)) return
-    try {
-      await uncommit(selectedFile)
-      await refreshCommitState()
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error removing commit'
-      window.alert(message)
+      setDataRoot(appliedDataRoot)
+      window.alert(`Could not switch workspace. ${err}`)
+    } finally {
+      setBusy(false)
     }
+  }
+
+  const changeInterpolation = (on: boolean, method: InterpMethod) => {
+    cancelAuto()
+    setInterpOn(on)
+    setInterpMethod(method)
+    if (on && currentTime && !committedTimes.has(currentTime)) setWorking(null)
+    if (!on) setWorking(params)
+  }
+
+  const handleApplyDataRoot = () => {
+    const next = dataRoot.trim()
+    if (next && next !== appliedDataRoot) void switchWorkspace({ dataRoot: next, outputFile })
+  }
+
+  const handlePickCsvFile = (path: string) => {
+    setCsvBrowserOpen(false)
+    void switchWorkspace({ dataRoot: appliedDataRoot, outputFile: path })
   }
 
   const handleAutoFit = async () => {
-    if (!selectedFile || autoRunning) return
+    if (!selectedFile || autoRequest.current) return
+    const controller = new AbortController()
+    autoRequest.current = controller
     setAutoRunning(true)
     try {
-      const result = await autoFit(selectedFile)
-      if (
-        result.px0 === null ||
-        result.py0 === null ||
-        result.px1 === null ||
-        result.py1 === null
-      ) {
-        window.alert(
-          `Auto fit failed: only ${result.nUsed} channel(s) passed filters ` +
-            `(need ${result.nRequired}). The interval may be flaring or too faint.`,
-        )
+      const result = await api.autoFit(selectedFile, controller.signal)
+      if (controller.signal.aborted) return
+      const { px0, py0, px1, py1 } = result
+      if (px0 === null || py0 === null || px1 === null || py1 === null) {
+        window.alert(`Auto fit failed. Only ${result.nUsed} channels passed filters (need ${result.nRequired}).`)
         return
       }
-      // Auto-fit fills the working params only; Commit to persist.
-      setParams({ px0: result.px0, py0: result.py0, px1: result.px1, py1: result.py1 })
+      setWorking({ px0, py0, px1, py1 })
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error during auto fit'
-      window.alert(message)
+      if (!controller.signal.aborted) window.alert(`Auto fit failed. ${err}`)
     } finally {
-      setAutoRunning(false)
+      if (autoRequest.current === controller) cancelAuto()
     }
   }
 
-  const handleUpdateHeader = async () => {
+  const writeAndRefresh = async (write: () => Promise<string | void>) => {
+    if (busy) return
+    cancelAuto()
+    setBusy(true)
+    let written = false
+    try {
+      const message = await write()
+      written = true
+      setWorkspace(await api.workspace())
+      if (message) window.alert(message)
+    } catch (err) {
+      window.alert(written ? `Saved. Refresh failed. ${err}` : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCommit = () => {
     if (!selectedFile) return
-    try {
-      const { time } = await updateHeader(selectedFile)
-      await refreshFileTimes()
-      window.alert(`Header updated for ${time}.`)
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error updating header'
-      window.alert(message)
-    }
+    void writeAndRefresh(async () => {
+      await api.commit(selectedFile, params)
+      setWorking(null)
+    })
   }
 
-  const handleUpdateAllHeaders = async () => {
-    try {
-      const { updated, skipped } = await updateAllHeaders()
-      await refreshFileTimes()
-      window.alert(
-        `Updated ${updated.length} header(s)` +
-          (skipped.length > 0 ? `, skipped ${skipped.length} (no CSV row).` : '.'),
-      )
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error updating headers'
-      window.alert(message)
-    }
+  const handleUncommit = () => {
+    if (!selectedFile || !window.confirm(`Remove the committed row for ${selectedFile}?`)) return
+    void writeAndRefresh(async () => {
+      await api.uncommit(selectedFile)
+      setWorking(interpOn ? null : params)
+    })
   }
 
-  const handleEditDataRootValue = (path: string) => {
-    setDataRoot(path)
+  const handleUpdateHeader = () => {
+    if (!selectedFile) return
+    void writeAndRefresh(async () => {
+      const { time } = await api.updateHeader(selectedFile)
+      return `Header updated for ${time}.`
+    })
   }
 
-  const handleApplyDataRoot = async () => {
-    const next = dataRoot.trim()
-    if (!next || next === appliedDataRoot) return
-    try {
-      const updatedRoot = await setDataRootApi(next)
-      setDataRoot(updatedRoot)
-      setAppliedDataRoot(updatedRoot)
-      const [files, times] = await Promise.all([
-        fetchDataFiles(),
-        fetchFileTimes().catch((): FileTimeInfo[] => []),
-      ])
-      setAvailableFiles(files)
-      setFileTimes(times)
-      if (files.length > 0) {
-        setSelectedFile(files[0])
-      } else {
-        setSelectedFile(null)
-        setData(null)
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error updating data root'
-      window.alert(message)
-    }
+  const handleUpdateAllHeaders = () => {
+    void writeAndRefresh(async () => {
+      const { updated, skipped } = await api.updateAllHeaders()
+      return `Updated ${updated.length} header(s)` +
+        (skipped.length > 0 ? `, skipped ${skipped.length} (no CSV row).` : '.')
+    })
   }
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+      if (busy || csvBrowserOpen || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
       const target = event.target as HTMLElement | null
-      if (target) {
-        const tag = target.tagName
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
-          return
-        }
-      }
-      if (event.key === 'ArrowLeft') {
-        goPrevFile()
-      } else if (event.key === 'ArrowRight') {
-        goNextFile()
-      }
+      if (target?.matches('input, textarea, select') || target?.isContentEditable) return
+      const next = currentIndex + (event.key === 'ArrowLeft' ? -1 : 1)
+      if (availableFiles[next]) selectFile(availableFiles[next])
     }
-
     window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [goPrevFile, goNextFile])
-
-  const contourData = data ?? EMPTY_MULTI_CHANNEL_DATA
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [busy, csvBrowserOpen, currentIndex, availableFiles, selectFile])
 
   return (
     <div className="app-root">
-      <div className="app-main">
+      <div className="app-main" inert={busy} aria-busy={busy}>
         <div className="col-left">
           <ControlPadPanel
             params={params}
-            onChangeParams={setParams}
+            onChangeParams={(next) => {
+              cancelAuto()
+              setWorking(next)
+            }}
             onCommit={handleCommit}
             onAuto={handleAutoFit}
             autoRunning={autoRunning}
             onUncommit={handleUncommit}
             selectedFile={selectedFile}
+            observationTime={currentTime}
             hasPrevFile={hasPrevFile}
             hasNextFile={hasNextFile}
-            onPrevFile={goPrevFile}
-            onNextFile={goNextFile}
+            onPrevFile={() => selectFile(availableFiles[currentIndex - 1])}
+            onNextFile={() => selectFile(availableFiles[currentIndex + 1])}
           />
           <div className="panel header-panel">
             <div className="panel-title">Headers</div>
@@ -453,11 +312,11 @@ function App() {
                 type="button"
                 className="load-data-button"
                 onClick={handleUpdateHeader}
-                disabled={!selectedFile}
+                disabled={!currentTime}
               >
                 Update header
               </button>
-              <button type="button" className="load-data-button" onClick={handleUpdateAllHeaders}>
+              <button type="button" className="load-data-button" onClick={handleUpdateAllHeaders} disabled={!fileTimes.length}>
                 Update all headers
               </button>
             </div>
@@ -479,19 +338,14 @@ function App() {
           />
         </div>
         <div className="col-mid">
-          <ContourPanel
-            data={contourData}
-            params={params}
-            channelRange={channelRange}
-            channelCadence={channelCadence}
-            drawSun={drawSun}
-            snrFilter={snrFilter}
-          />
+          <ContourPanel data={channelCatalog.length ? contourData : EMPTY_DATA} params={params} drawSun={drawSun} />
           <TimelinePanel
-            fileTimes={fileTimes}
+            timeline={timeline}
+            view={view}
+            onViewChange={setZoom}
             selectedFile={selectedFile}
             committedTimes={committedTimes}
-            onSelectFile={setSelectedFile}
+            onSelectFile={selectFile}
           />
         </div>
         <div className="col-right">
@@ -499,29 +353,29 @@ function App() {
             dataRoot={dataRoot}
             availableFiles={availableFiles}
             selectedFile={selectedFile}
-            onChangeSelectedFile={setSelectedFile}
-            onChangeDataRootValue={handleEditDataRootValue}
+            onChangeSelectedFile={selectFile}
+            onChangeDataRootValue={setDataRoot}
             onApplyDataRoot={handleApplyDataRoot}
             outputFile={outputFile}
             onSelectCsv={() => setCsvBrowserOpen(true)}
           />
           <ParamPlots
-            series={paramSeries}
-            fileTimes={fileTimes}
+            series={fits}
+            excludedDates={paramSeries.length - fits.length}
+            timeline={timeline}
+            view={view}
             selectedFile={selectedFile}
             current={params}
             interpOn={interpOn}
-            onToggleInterp={setInterpOn}
+            onToggleInterp={(on) => changeInterpolation(on, interpMethod)}
             interpMethod={interpMethod}
-            onMethodChange={setInterpMethod}
+            onMethodChange={(method) => changeInterpolation(interpOn, method)}
           />
         </div>
       </div>
-      <CsvBrowser
-        open={csvBrowserOpen}
-        onClose={() => setCsvBrowserOpen(false)}
-        onSelect={handlePickCsvFile}
-      />
+      {csvBrowserOpen && (
+        <CsvBrowser api={api} onClose={() => setCsvBrowserOpen(false)} onSelect={handlePickCsvFile} />
+      )}
     </div>
   )
 }

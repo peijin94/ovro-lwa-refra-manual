@@ -11,7 +11,9 @@ __pycache__/
 # C extensions
 *.so
 
-data/*
+# Local datasets and generated results at any depth
+data/
+results/
 
 # Output correction table (user-generated)
 *.csv
