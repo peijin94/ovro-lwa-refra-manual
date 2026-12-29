@@ -56,6 +56,19 @@ def commit(client, filename=NAME, **changes):
     return response.json()
 
 
+def test_channel_peaks_include_unfiltered_data(client, tmp_path):
+    with h5py.File(tmp_path / NAME, "r+") as f:
+        f["FITS_pol0ch0000"][0, 0, 12, 9] = 2.5e6
+        f["FITS_pol0ch0000"][0, 0, 5, 5] = np.inf
+        f["FITS_pol0ch0001"][:] = np.nan
+        f["FITS_pol0ch0002"][:] = 0
+        f["FITS_pol0ch0003"][0, 0, -17:, -17:] = np.nan
+    channels = client.get("/api/channel-list", params={"filename": NAME}).json()["channels"]
+    assert [ch["peakTbK"] for ch in channels] == [2.5e6, None, 0, 1e6, 1e6]
+    assert channels[0]["snr"] == 25000
+    assert all(ch["snr"] is None for ch in channels[1:4])
+
+
 def test_decode_cache_contours_and_fit(client, tmp_path, monkeypatch):
     check_file(tmp_path / NAME)
     original = starter.recover_fits_from_h5
@@ -71,7 +84,7 @@ def test_decode_cache_contours_and_fit(client, tmp_path, monkeypatch):
     assert len(channels) == 5 and all(ch["snr"] > 10 for ch in channels)
     query = dict(filename=NAME, channels="0,2,2,4", contour_value=200000)
     contours = client.get("/api/contours", params=query).json()
-    assert [ch["index"] for ch in contours["channels"]] == [0, 2, 4]
+    assert contours["channels"] == [channels[i] for i in (0, 2, 4)]
     assert len(contours["contours"]) == 3
     assert contours["solarRadiusArcsec"] is None
     fit = client.post("/api/auto-fit", json={"filename": NAME}).json()

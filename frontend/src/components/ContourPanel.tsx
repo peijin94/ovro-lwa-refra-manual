@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as d3 from 'd3'
 import palette from '../../../frequency-colors.json'
+import { frequencyColor } from '../frequency'
 import type { Api, ContextImage, ContextSource } from '../api'
 import type { MultiChannelData, Params } from '../types'
 
@@ -49,11 +50,6 @@ const contourLine = d3.line<{ x: number; y: number }>()
   .x(p => p.x)
   .y(p => -p.y)
   .curve(d3.curveCatmullRom.alpha(0.5))
-
-// Keep each physical frequency the same color across frames and channel selections.
-const frequencyColor = d3.scaleSequential(d3.piecewise(d3.interpolateRgb, palette.colors))
-  .domain([palette.minMHz, palette.maxMHz])
-  .clamp(true)
 
 export function ContourPanel({
   api,

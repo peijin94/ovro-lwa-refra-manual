@@ -5,7 +5,7 @@ multi-channel contour data derived from FITS/HDF5 inputs.
 
 ## Endpoints
 
-1. `GET /api/channel-list?filename=...` returns `channels` for the entire cube. Each channel includes its original zero-based index, frequency in Hz and SNR. SNR is the peak divided by the RMS of the last 10% of rows and columns, or `null` when undefined.
+1. `GET /api/channel-list?filename=...` returns `channels` for the entire cube. The range selector plots each channel's peak in MK against its original index, with the corresponding measured frequency in MHz. Missing peaks leave gaps in the trace.
 2. The UI applies the inclusive index range, optional SNR > 10 filter and cadence in that order. Cadence counts the remaining channels, starting at the first one.
 3. `GET /api/contours?filename=...&contour_value=200000&value_power_index=-0.1&channels=28,33,38` computes contours for the unique requested indices in order. An empty `channels` list selects none. If the parameter is omitted, the first `max_channels` channels are used (default 128). The renderer draws every returned path.
 
@@ -19,6 +19,7 @@ The contour response has this form.
       "id": "ch0001",
       "index": 0,
       "freqHz": 5.0e7,
+      "peakTbK": 1250000,
       "snr": 30.5
     }
   ],
@@ -48,6 +49,8 @@ The contour response has this form.
   - `id`: unique channel identifier string (referenced by `channelId`).
   - `index`: zero-based channel index in the original cube.
   - `freqHz`: channel center frequency in Hz. The viewer uses this value to color contours from red at low frequencies to blue at high frequencies on the [shared MHz scale](../frequency-colors.json).
+  - `peakTbK`: maximum finite pixel in the decoded channel image (K), or `null` when no finite pixel exists. The measurement covers the full image, including emission outside the solar disk.
+  - `snr`: peak divided by the RMS of the last 10% of rows and columns, or `null` when undefined. A channel can have a valid peak even if its corner RMS is unavailable or zero.
 - `contours`: list of contour polygons
   - `channelId`: channel `id` this contour belongs to.
   - `level`: per-channel contour level in data units, computed as

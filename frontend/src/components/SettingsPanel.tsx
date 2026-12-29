@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { ChannelRange } from '../types'
+import type { ChannelMeta, ChannelRange } from '../types'
+import { ChannelRangePlot } from './ChannelRangePlot'
 
 type SettingsPanelProps = {
   contourValue: number
@@ -10,7 +11,7 @@ type SettingsPanelProps = {
   onChangeChannelRange: (range: ChannelRange) => void
   channelCadence: number
   onChangeChannelCadence: (value: number) => void
-  maxChannelIndex: number
+  channels: ChannelMeta[]
   drawSun: boolean
   onChangeDrawSun: (value: boolean) => void
   snrFilter: boolean
@@ -37,7 +38,7 @@ export function SettingsPanel({
   onChangeChannelRange,
   channelCadence,
   onChangeChannelCadence,
-  maxChannelIndex,
+  channels,
   drawSun,
   onChangeDrawSun,
   snrFilter,
@@ -64,17 +65,6 @@ export function SettingsPanel({
   const commitPowerIndex = () => {
     if (Number.isFinite(localPowerIndex)) onChangeValuePowerIndex(localPowerIndex)
     else setLocalPowerIndex(valuePowerIndex)
-  }
-
-  const handleChannelRangeChange = (key: 'start' | 'end', value: number) => {
-    if (!Number.isFinite(value)) return
-    const clamped = Math.min(Math.max(0, Math.floor(value)), maxChannelIndex)
-    const next: ChannelRange = { ...channelRange, [key]: clamped }
-    if (next.start > next.end) {
-      if (key === 'start') next.end = clamped
-      else next.start = clamped
-    }
-    onChangeChannelRange(next)
   }
 
   return (
@@ -127,7 +117,7 @@ export function SettingsPanel({
             />
           </div>
         </div>
-        <div className="control-field">
+        <div className="control-field channel-options">
           <label
             htmlFor="draw-sun"
             title="Show the zero axes and dotted optical limb. Bright emission near or beyond the limb can pull the contour centroid away from the disk center."
@@ -141,8 +131,6 @@ export function SettingsPanel({
             />
             Draw Sun R⊙
           </label>
-        </div>
-        <div className="control-field">
           <label htmlFor="snr-filter" title="Keep channels with max(image) / RMS(upper-right 10% corner) > 10">
             <input
               id="snr-filter"
@@ -153,41 +141,24 @@ export function SettingsPanel({
             />
             SNR &gt; 10
           </label>
-        </div>
-        <div className="control-field">
-          <label>Channel range</label>
-          <div className="channel-range-inputs">
+          <label title="Show every Nth channel after filtering">
+            Cadence
             <input
+              id="channel-cadence"
+              aria-label="Channel cadence"
               type="number"
-              min={0}
-              max={maxChannelIndex}
-              value={channelRange.start}
-              title="Channel range start"
-              onChange={(e) => handleChannelRangeChange('start', Number(e.target.value))}
+              min={1}
+              value={channelCadence}
+              onChange={(e) => {
+                const v = Math.floor(Number(e.target.value))
+                if (Number.isFinite(v)) onChangeChannelCadence(Math.max(1, v))
+              }}
             />
-            <input
-              type="number"
-              min={0}
-              max={maxChannelIndex}
-              value={channelRange.end}
-              title="Channel range end"
-              onChange={(e) => handleChannelRangeChange('end', Number(e.target.value))}
-            />
-          </div>
+          </label>
         </div>
-        <div className="control-field">
-          <label htmlFor="channel-cadence">Channel cadence</label>
-          <input
-            id="channel-cadence"
-            type="number"
-            min={1}
-            value={channelCadence}
-            onChange={(e) => {
-              const v = Math.floor(Number(e.target.value))
-              if (Number.isFinite(v)) onChangeChannelCadence(Math.max(1, v))
-            }}
-          />
-        </div>
+        {channels.length
+          ? <ChannelRangePlot channels={channels} range={channelRange} onChange={onChangeChannelRange} />
+          : <div className="channel-placeholder">No channel data</div>}
       </div>
     </div>
   )

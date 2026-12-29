@@ -18,14 +18,17 @@ async page => {
   let release
   const delayed = new Promise(resolve => { release = resolve })
   const contextRequests = []
+  const contourRequests = []
   await tab.route('**/api/**', async route => {
     const request = route.request()
     const url = new URL(request.url())
     const dataRoot = decodeURIComponent(request.headers()['x-data-root'] || '/first')
     // Unsorted frequencies with repeated 50 MHz channels and a narrower second selection.
     const mhz = { 11: 60, 12: 87, 17: 18, 21: 70 }
-    const channels = Array.from({ length: dataRoot === '/first' ? 30 : 10 }, (_, index) => ({
+    const channelCount = dataRoot === '/first' ? 30 : dataRoot === '/single' ? 1 : 10
+    const channels = Array.from({ length: channelCount }, (_, index) => ({
       id: 'ch' + index, index, freqHz: (mhz[index] ?? 50) * 1e6, snr: index === 7 ? 1 : 50,
+      peakTbK: index === 3 || channelCount === 1 ? null : (index + 1) * 1e5,
     }))
     switch (url.pathname) {
       case '/api/workspace':
@@ -58,6 +61,7 @@ async page => {
         } })
       }
       case '/api/contours': {
+        contourRequests.push(url.searchParams.get('channels'))
         const selected = url.searchParams.get('channels').split(',').map(i => channels[Number(i)])
         const contours = selected.map(ch => ({
           channelId: ch.id, level: 200000, points: [{ x: 0, y: 0 }, { x: 50, y: 100 }],
@@ -110,8 +114,42 @@ async page => {
     const xs = await committed.evaluateAll(cs => cs.map(c => c.cx.baseVal.value))
     check(Math.abs(xs[1] - xs[0]) > 200, 'Fit series does not use the full observation range')
     check(!contextRequests.length, 'Context must be opt-in')
-    await tab.getByTitle('Channel range start').fill('11')
-    await tab.getByTitle('Channel range end').fill('21')
+    const chart = tab.locator('.channel-chart')
+    const start = tab.getByRole('slider', { name: 'Channel range start' })
+    const end = tab.getByRole('slider', { name: 'Channel range end' })
+    const limits = async () => [await start.getAttribute('aria-valuenow'), await end.getAttribute('aria-valuenow')].join()
+    const point = i => chart.locator(`circle[data-channel="${i}"]`)
+    check(await limits() === '6,29' && await chart.locator('circle[data-channel]').count() === 29,
+      'Missing peaks must leave gaps while filtered and out-of-range channels remain visible')
+    check(await point(3).count() === 0 && await point(7).count() === 1, 'Peak mask is wrong')
+    check(await point(12).getAttribute('fill') === await stroke(12), 'Chart and contour frequencies differ')
+    const cadence = tab.getByRole('spinbutton', { name: 'Channel cadence' })
+    check((await cadence.boundingBox()).width < 80, 'Channel cadence is too wide')
+    await chart.scrollIntoViewIfNeeded()
+    await point(7).hover()
+    await chart.getByText('Ch 7 · 50.00 MHz · 0.8 MK').waitFor()
+    const dragCursor = async (cursor, target) => {
+      const handle = await cursor.locator('rect').last().boundingBox()
+      const sample = await point(target).boundingBox()
+      const row = handle.y + handle.height / 2
+      const before = contourRequests.length
+      await tab.mouse.move(handle.x + handle.width / 2, row)
+      await tab.mouse.down()
+      await tab.mouse.move(sample.x + sample.width / 2, row, { steps: 6 })
+      check(contourRequests.length === before, 'Drag preview requested contours before release')
+      const done = tab.waitForResponse('**/api/contours?*')
+      await tab.mouse.up()
+      await done
+      check(contourRequests.length === before + 1, 'Expected one contour request on release')
+    }
+    await dragCursor(start, 10)
+    await dragCursor(end, 21)
+    check(await limits() === '10,21', 'Dragging did not select the expected channels')
+    await start.press('ArrowRight')
+    await tab.locator('.contour-svg path[data-channel="11"]').waitFor()
+    check(await limits() === '11,21' && await indices() === '11,16,21', 'Keyboard step failed')
+    check(await tab.getByLabel('Data file', { exact: true }).inputValue() === files[0].name,
+      'Cursor arrow key changed the observation')
     const toggle = tab.getByLabel('Load context')
     await toggle.check()
     const context = tab.locator('.solar-context image')
@@ -140,6 +178,7 @@ async page => {
     await tab.waitForLoadState('networkidle')
     check(Math.abs(Number(await px.inputValue()) - 20) < 0.0001, 'Stale fit or bad interpolation')
     check(await indices() === '11,16,21', 'Same channel count reset the manual range')
+    check(await limits() === '11,21', 'Range cursors reset between frames')
     check(await stroke(16) === at50, 'Changing frames or filtering channels recolored 50 MHz')
     const images = await context.evaluateAll(nodes => nodes.map(node =>
       ['x', 'y', 'width', 'height'].map(attr => Number(node.getAttribute(attr)))))
@@ -180,6 +219,14 @@ async page => {
     await root.press('Enter')
     await tab.locator('.contour-svg path[data-channel="2"]').waitFor()
     check(await indices() === '2,8', 'Stale contours after switching folders')
+    check(await limits() === '2,9', 'Changed channel count did not reset cursors')
+    await start.press('End')
+    await start.press('ArrowRight')
+    check(await limits() === '9,9', 'Could not select one channel or cursor crossed the other')
+    await start.press('Home')
+    check(await limits() === '0,9', 'Could not separate the cursors after selecting one channel')
+    await point(2).click()
+    check(await limits() === '2,9', 'Clicking the spectrum did not move the nearer cursor')
     await root.fill('/dense')
     await root.press('Enter')
     const track = tab.locator('.timeline-track')
@@ -220,7 +267,9 @@ async page => {
       'Single observation not centered after folder switch')
     check(await committed.count() === 0 && Number(await px.inputValue()) === 0,
       'An unrelated observing date was plotted or used for interpolation')
-    return 'Channels, solar guides, context registration, interpolation, dates, plot and timeline zoom and pan passed'
+    await chart.getByText('No finite peaks').waitFor()
+    check(await limits() === '0,0', 'Invalid range for a single channel')
+    return 'Peak spectrum, range cursors, channels, solar guides, context, interpolation, dates, zoom and pan passed'
   } finally {
     release()
     await tab.close()

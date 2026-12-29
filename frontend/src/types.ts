@@ -3,6 +3,8 @@ export type ChannelMeta = {
   index: number
   /** Channel center frequency in Hz */
   freqHz: number
+  /** Peak finite pixel in the decoded image (K), or null if none is finite. */
+  peakTbK: number | null
   /** max(image) / RMS of the upper-right 10% corner, or null if undefined */
   snr?: number | null
 }

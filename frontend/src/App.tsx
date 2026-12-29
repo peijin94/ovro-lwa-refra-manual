@@ -57,7 +57,7 @@ function App() {
   const [working, setWorking] = useState<Params | null>(null)
   const [contourValue, setContourValue] = useState(2e5)
   const [valuePowerIndex, setValuePowerIndex] = useState(-0.1)
-  const [{ count: channelCount, range: channelRange }, setChannels] = useState<{
+  const [{ range: channelRange }, setChannels] = useState<{
     count: number; range: ChannelRange
   }>({ count: 0, range: { start: 0, end: 0 } })
   const [channelCadence, setChannelCadence] = useState(5)
@@ -336,7 +336,7 @@ function App() {
             onChangeChannelRange={range => setChannels(prev => ({ ...prev, range }))}
             channelCadence={channelCadence}
             onChangeChannelCadence={setChannelCadence}
-            maxChannelIndex={Math.max(0, channelCount - 1)}
+            channels={channelCatalog}
             drawSun={drawSun}
             onChangeDrawSun={setDrawSun}
             snrFilter={snrFilter}

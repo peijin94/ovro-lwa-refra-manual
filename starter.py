@@ -133,27 +133,44 @@ def _image_arrays(meta, data) -> Tuple[np.ndarray, np.ndarray, np.ndarray | None
   return freqs_hz, cube, x_coords, y_coords
 
 
-def _channel_snr(image: np.ndarray) -> float | None:
-  """SNR = max(image) / RMS of the upper-right 10% corner.
+def _channel_stats(image: np.ndarray) -> tuple[float | None, float | None]:
+  """Return the finite image peak (K) and its SNR, independently.
 
   Image row index increases with sky y, and the contour plot puts larger y
   at the top, so the upper-right corner is the last 10% of rows and columns.
-  Returns None when the peak or corner RMS is not a positive finite number.
   """
   if image.ndim != 2 or image.size == 0:
-    return None
+    return None, None
+  valid = np.isfinite(image)
+  if not valid.any():
+    return None, None
+  peak = float(np.max(image if valid.all() else image[valid]))
   ny, nx = image.shape
   n_y = max(1, int(np.ceil(0.10 * ny)))
   n_x = max(1, int(np.ceil(0.10 * nx)))
   corner = np.asarray(image[ny - n_y :, nx - n_x :], dtype=float)
   finite = corner[np.isfinite(corner)]
-  if finite.size == 0 or not np.isfinite(image).any():
-    return None
-  peak = float(np.nanmax(image))
+  if finite.size == 0:
+    return peak, None
   rms = float(np.sqrt(np.mean(np.square(finite))))
-  if not np.isfinite(peak) or not np.isfinite(rms) or rms <= 0.0:
-    return None
-  return peak / rms
+  if not np.isfinite(rms) or rms <= 0.0:
+    return peak, None
+  return peak, peak / rms
+
+
+def _channel_snr(image: np.ndarray) -> float | None:
+  return _channel_stats(image)[1]
+
+
+def _channel_metadata(index: int, freq_hz: float, image: np.ndarray) -> Dict[str, Any]:
+  peak, snr = _channel_stats(image)
+  return {
+    "id": f"ch{index:04d}",
+    "index": index,
+    "freqHz": float(freq_hz),
+    "peakTbK": peak,
+    "snr": snr,
+  }
 
 
 def _build_multi_channel_contours(
@@ -200,17 +217,10 @@ def _build_multi_channel_contours(
   contours: List[Dict[str, Any]] = []
 
   for ch_idx in indices:
-    chan_id = f"ch{ch_idx:04d}"
-    channels.append(
-      {
-        "id": chan_id,
-        "index": ch_idx,
-        "freqHz": float(freqs_arr[ch_idx]),
-      }
-    )
-
     image = data[ch_idx, :, :]
-    channels[-1]["snr"] = _channel_snr(image)
+    channel = _channel_metadata(ch_idx, freqs_arr[ch_idx], image)
+    channels.append(channel)
+    chan_id = channel["id"]
 
     # skimage.measure.find_contours uses (row, col) ~= (y, x)
     # Per-channel contour level:
@@ -616,7 +626,7 @@ def get_channel_list(
     paths: Selection,
     filename: str = Query(..., description="HDF5 file name under the data/ directory"),
 ) -> Dict[str, Any]:
-  """Return channel metadata and SNR without computing contours."""
+  """Return the full peak brightness spectrum and SNR without computing contours."""
   hdf5_path = _resolve_data_file(paths.root, filename)
 
   try:
@@ -625,16 +635,7 @@ def get_channel_list(
     traceback.print_exc()
     raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-  channels: List[Dict[str, Any]] = []
-  for ch_idx, freq_hz in enumerate(np.asarray(freqs_hz, dtype=float).reshape(-1)):
-    channels.append(
-      {
-        "id": f"ch{ch_idx:04d}",
-        "index": ch_idx,
-        "freqHz": float(freq_hz),
-        "snr": _channel_snr(data[ch_idx]),
-      }
-    )
+  channels = [_channel_metadata(i, freq, data[i]) for i, freq in enumerate(freqs_hz)]
   return {"channels": channels}
 
 

@@ -7,11 +7,7 @@ Web app for interactively fitting **px0, py0, px1, py1** so that multi-frequency
 
 where *f* is channel frequency in Hz. Results are written to a CSV (e.g. `manual_corr.csv`) keyed by the UTC observation time.
 
-
----
-<img width="1758" alt="ovro-lwa-refra-manual UI" src="docs/screenshot.png" />
-
----
+![OVRO-LWA refraction tool with Load context enabled, showing radio contours from channels 28–132 over AIA 304 Å and LASCO C2 images at 1.41× zoom](docs/screenshot.png)
 
 ## Background
 
@@ -77,7 +73,7 @@ Three columns: controls left, plots middle, files + fit history right.
 
 - **Control** (left): P0 and P1 joysticks and numeric Px/Py, **Previous/Next file** buttons with the UTC observation time, **Auto** (automatic quiet-Sun fit, fills the working values), **Commit**, and **Un-commit** (removes the current file's CSV row).
 - **Headers** (left, below Control): **Update header** writes the current file's CSV-committed row into its HDF header (`PX0/PY0/PX1/PY1`); **Update all headers** does this for every file with a CSV row.
-- **Settings** (left): Contour value (slider 0–1e6) and power-index (slider −1–1), each with an exact-entry field; Draw Sun, SNR > 10, channel range, channel cadence.
+- **Settings** (left) includes the contour value and power index, solar guides, SNR filter, cadence and a channel range plot. The plot shows the maximum finite pixel brightness temperature per channel in megakelvin (MK). Each horizontal tick pairs the original channel number with its frequency in MHz.
 - **Contour** shows multi-channel contours with the current correction applied. “Draw Sun R⊙” displays the fixed X = 0 and Y = 0 axes and a dotted optical limb using the observation’s `RSUN_OBS` (960″ fallback). Bright emission near or beyond the limb can bias the fitted center. Compare opposing arcs of the diffuse radio disk, whose extent can vary with frequency.
   - **Red marks low frequencies** (long wavelengths) and **blue marks high frequencies** (short wavelengths). The panel and the comparison plots share a [fixed 18–87 MHz scale](frequency-colors.json). Filtering channels or changing frames preserves each frequency’s color. Frequencies outside the scale use the nearest endpoint color.
   - Use **+** and **−** to zoom from 0.5× to 16×. Scroll over a feature to zoom around it, or drag the sky to pan. **Reset** centers the Sun at 1×. The view stays in place as you step through frames. These controls leave the timeline and correction values unchanged.
@@ -107,7 +103,12 @@ Three copies of the params exist, and the UI keeps them visually distinct:
 2. **Tune contour display (Settings)**  
    - **Contour value**: Base contour level (blur to apply).  
    - **Power-index**: Exponent for scaling level with frequency (blur to apply).  
-   - **Channel range** is inclusive. The range stays selected when the next frame has the same number of channels. A change in channel count restores the default range. **SNR > 10** keeps channels whose peak exceeds ten times the RMS in the upper-right corner (10% of each axis). **Channel cadence** is applied once to the remaining channels. A cadence of 5 shows the first, sixth, eleventh, and so on.
+   - **Channel range** shows all channels before filtering. Hover to read the channel, frequency and peak. Drag the upper grip for the start or the lower grip for the end, or click the plot to move the nearer cursor. The shaded range includes both endpoints. Release to refresh the contours.
+
+     ![Channel range cursors at 28 and 132 with the peak for channel 57 shown at 53.77 MHz](docs/channel-range.png)
+
+   - For fine adjustments, focus a cursor and use the arrow keys to move one channel at a time. The range stays selected across frames with the same channel count. A different count restores the default range.
+   - **SNR > 10** keeps channels whose peak exceeds ten times the RMS in the upper-right corner (10% of each axis). **Cadence** samples the remaining channels. A cadence of 5 shows the first, sixth, eleventh, and so on.
    Use these so the contours are visible and not too crowded.
 
 3. **Align contours with P0 and P1 (Control)**  
@@ -153,7 +154,7 @@ Time,px0,px1,py0,py1
 ### Tips
 
 - **Select .csv** switches the working table and loads every valid row: the timeline, fit-series plots, current-frame coefficients, and header updates all follow the newly loaded file. Rows need a time plus finite px0 and py0 (`time`, `px0_smooth`, and `py0_smooth` are accepted). Blank or non-finite rows are skipped.
-- If contours are missing or wrong, adjust **Contour value** and **Power-index** (and channel range/cadence) in Settings; changes apply after you blur the fields or change focus.  
+- If contours are missing, check the selected range, SNR filter and cadence. Adjust **Contour value** and **Power-index** in Settings. Leave the numeric field to apply the change.
 - **Commit** uses the *current* data file’s timestamp. Use **‹** / **›** to select the correct file before committing.
 
 ---

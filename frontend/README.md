@@ -38,7 +38,7 @@ Keep the rebuilt `dist/` directory with source changes. The Python backend serve
 
 ## Browser regression check
 
-With the Python backend running, use a separate Playwright CLI browser from the repository root. The test opens a tab with synthetic API responses and checks channel selection, fractional timestamps, mixed-date tables, timeline navigation, contour zoom and pan, solar image registration, interpolation, late auto-fit results and folder changes.
+With the Python backend running, use a separate Playwright CLI browser from the repository root. The test opens a tab with synthetic API responses and checks peak brightness, range cursor dragging and keyboard steps, channel selection, fractional timestamps, mixed-date tables, timeline navigation, contour zoom and pan, solar image registration, interpolation, late auto-fit results and folder changes.
 
 ```bash
 npx --yes --package @playwright/cli playwright-cli -s=refra-test open http://127.0.0.1:8989
