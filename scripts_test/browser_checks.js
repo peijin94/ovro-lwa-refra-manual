@@ -22,8 +22,10 @@ async page => {
     const request = route.request()
     const url = new URL(request.url())
     const dataRoot = decodeURIComponent(request.headers()['x-data-root'] || '/first')
+    // Unsorted frequencies with repeated 50 MHz channels and a narrower second selection.
+    const mhz = { 11: 60, 12: 87, 17: 18, 21: 70 }
     const channels = Array.from({ length: dataRoot === '/first' ? 30 : 10 }, (_, index) => ({
-      id: 'ch' + index, index, freqHz: 5e7, snr: index === 7 ? 1 : 50,
+      id: 'ch' + index, index, freqHz: (mhz[index] ?? 50) * 1e6, snr: index === 7 ? 1 : 50,
     }))
     switch (url.pathname) {
       case '/api/workspace':
@@ -77,6 +79,13 @@ async page => {
     const indices = () => paths.evaluateAll(ps => ps.map(p => p.dataset.channel).join(','))
     await paths.first().waitFor()
     check(await indices() === '6,12,17,22,27', 'Range, SNR or cadence applied incorrectly')
+    const stroke = index => tab.locator(`.contour-svg path[data-channel="${index}"]`)
+      .evaluate(path => getComputedStyle(path).stroke)
+    const [hr, hg, hb] = (await stroke(12)).match(/\d+/g).map(Number)
+    const [lr, lg, lb] = (await stroke(17)).match(/\d+/g).map(Number)
+    check(hb > Math.max(hr, hg) && lr > Math.max(lg, lb), 'Expected blue at 87 MHz and red at 18 MHz')
+    const at50 = await stroke(6)
+    check(await stroke(27) === at50, 'Equal frequencies must share a color')
     const guides = tab.locator('.solar-guides')
     const aligned = await guides.evaluate(group => {
       const [vertical, horizontal] = group.querySelectorAll('line')
@@ -131,6 +140,7 @@ async page => {
     await tab.waitForLoadState('networkidle')
     check(Math.abs(Number(await px.inputValue()) - 20) < 0.0001, 'Stale fit or bad interpolation')
     check(await indices() === '11,16,21', 'Same channel count reset the manual range')
+    check(await stroke(16) === at50, 'Changing frames or filtering channels recolored 50 MHz')
     const images = await context.evaluateAll(nodes => nodes.map(node =>
       ['x', 'y', 'width', 'height'].map(attr => Number(node.getAttribute(attr)))))
     check(JSON.stringify(images) === '[[-6000,-6000,12000,12000],[-1200,-1200,2400,2400]]',

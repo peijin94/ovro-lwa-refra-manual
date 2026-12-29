@@ -111,6 +111,23 @@
   pointer-events: none;
 }
 
+.frequency-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+  color: #cbd5e1;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.frequency-legend span {
+  width: min(50%, 20rem);
+  height: 0.5rem;
+  border-radius: 2px;
+}
+
 .context-toggle,
 .context-status {
   display: flex;

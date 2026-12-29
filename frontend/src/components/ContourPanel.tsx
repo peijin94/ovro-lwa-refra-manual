@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as d3 from 'd3'
+import palette from '../../../frequency-colors.json'
 import type { Api, ContextImage, ContextSource } from '../api'
 import type { MultiChannelData, Params } from '../types'
 
@@ -49,15 +50,10 @@ const contourLine = d3.line<{ x: number; y: number }>()
   .y(p => -p.y)
   .curve(d3.curveCatmullRom.alpha(0.5))
 
-function jetColor(t: number): string {
-  // Clamp t to [0, 1]
-  const tt = Math.max(0, Math.min(1, t))
-  // Simple jet-like approximation
-  const r = Math.max(0, Math.min(1, 1.5 - Math.abs(4 * tt - 3)))
-  const g = Math.max(0, Math.min(1, 1.5 - Math.abs(4 * tt - 2)))
-  const b = Math.max(0, Math.min(1, 1.5 - Math.abs(4 * tt - 1)))
-  return d3.rgb(r * 255, g * 255, b * 255).formatHex()
-}
+// Keep each physical frequency the same color across frames and channel selections.
+const frequencyColor = d3.scaleSequential(d3.piecewise(d3.interpolateRgb, palette.colors))
+  .domain([palette.minMHz, palette.maxMHz])
+  .clamp(true)
 
 export function ContourPanel({
   api,
@@ -101,8 +97,8 @@ export function ContourPanel({
 
     const byChannel = d3.group(data.contours, contour => contour.channelId)
     const channels = data.channels.filter(ch => byChannel.has(ch.id)).sort((a, b) => a.index - b.index)
-    return channels.flatMap((ch, i) => {
-      const color = jetColor(channels.length === 1 ? 0.5 : i / (channels.length - 1))
+    return channels.flatMap(ch => {
+      const color = frequencyColor(ch.freqHz / 1e6)
       const invF2 = 1 / (ch.freqHz * ch.freqHz)
       // px0/py0 are the fitted apparent-Sun offsets, same convention as
       // lwasolarutl.refraction_corr. Subtract them so the contours move
@@ -168,6 +164,11 @@ export function ContourPanel({
           </svg>
           {!selectedContours.length && <div className="contour-empty">No contours at this range</div>}
         </div>
+      </div>
+      <div className="frequency-legend" title="Red indicates longer wavelengths, blue indicates shorter wavelengths">
+        {palette.minMHz} MHz
+        <span style={{ background: `linear-gradient(to right, ${palette.colors.join(',')})` }} />
+        {palette.maxMHz} MHz
       </div>
       {request && (
         <div className="context-status" role="status">

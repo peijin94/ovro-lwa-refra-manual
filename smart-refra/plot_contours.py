@@ -4,6 +4,7 @@ Run from the repository root with the app dependencies and matplotlib installed.
 """
 
 import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -24,6 +25,14 @@ from auto_fit import refraction_fit_param
 from corrections import CorrectionTable, normalize_time
 from starter import _channel_snr, _image_arrays, _solar_radius_arcsec
 from util import recover_fits_from_h5
+
+
+def frequency_colors():
+    """Use the same fixed MHz scale and color stops as the web panel."""
+    palette = json.loads((ROOT / "frequency-colors.json").read_text())
+    scale = mpl.colors.Normalize(palette["minMHz"], palette["maxMHz"], clip=True)
+    cmap = mpl.colors.LinearSegmentedColormap.from_list("frequency", palette["colors"])
+    return mpl.cm.ScalarMappable(norm=scale, cmap=cmap)
 
 
 def solar_guides(ax, radius_arcsec):
@@ -55,8 +64,7 @@ def compare(meta, data, manual):
     selected = [i for i in range(len(freqs) // 5, len(freqs)) if (_channel_snr(cube[i]) or 0) > 10]
     if not selected:
         raise ValueError("No channels pass SNR > 10")
-    scale = mpl.colors.Normalize(min(freqs[selected]) / 1e6, max(freqs[selected]) / 1e6)
-    colors = mpl.cm.ScalarMappable(norm=scale, cmap="turbo")
+    colors = frequency_colors()
     paths, hz = [], []
     for i in selected:
         level = 2e5 * (freqs[i] / freqs[0]) ** -0.1

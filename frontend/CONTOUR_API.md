@@ -46,8 +46,8 @@ The contour response has this form.
 - `solarRadiusArcsec` gives the apparent optical radius from `RSUN_OBS` in arcseconds. It is `null` if missing, nonfinite or nonpositive. The viewer falls back to 960″. The dotted limb and zero axes remain fixed in sky coordinates.
 - `channels`: one entry per requested channel
   - `id`: unique channel identifier string (referenced by `channelId`).
-  - `index`: integer index (0-based) in frequency order.
-  - `freqHz`: channel center frequency in Hz (typically 20–80 × 10^6).
+  - `index`: zero-based channel index in the original cube.
+  - `freqHz`: channel center frequency in Hz. The viewer uses this value to color contours from red at low frequencies to blue at high frequencies on the [shared MHz scale](../frequency-colors.json).
 - `contours`: list of contour polygons
   - `channelId`: channel `id` this contour belongs to.
   - `level`: per-channel contour level in data units, computed as
