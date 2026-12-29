@@ -10,6 +10,7 @@ export type { InterpMethod }
 type ParamPlotsProps = {
   /** Committed CSV rows (numeric params). */
   series: ParamSeriesRow[]
+  proposed: ReadonlyMap<string, ParamSeriesRow>
   excludedDates: number
   timeline: Timeline
   view: TimeRange
@@ -36,6 +37,7 @@ function MiniPlot({
   origin,
   view,
   committed,
+  proposed,
   header,
   current,
 }: {
@@ -43,6 +45,7 @@ function MiniPlot({
   origin: number
   view: TimeRange
   committed: Point[]
+  proposed: Point[]
   header: Point[]
   current: Point | null
 }) {
@@ -53,7 +56,7 @@ function MiniPlot({
   const padT = 9
   const padB = 20
 
-  const all = current ? [...committed, ...header, current] : [...committed, ...header]
+  const all = [...committed, ...proposed, ...header, ...(current ? [current] : [])]
   const { start: t0, end: t1 } = view
   const vs = all.map(p => p.v)
   let v0 = vs.length ? Math.min(...vs) : 0
@@ -108,6 +111,11 @@ function MiniPlot({
             fill="#f59e0b"
           />
         ))}
+        {proposed.map((p, i) => (
+          <rect key={`p${i}`} x={X(p.t)-3} y={Y(p.v)-3} width="6" height="6" rx="1" fill="#bc9aff">
+            <title>Smart-refra · {fmtT(p.t)} UTC · {p.v.toPrecision(6)}</title>
+          </rect>
+        ))}
         {committed.map((p, i) => (
           <circle key={`c${i}`} cx={X(p.t)} cy={Y(p.v)} r={3} fill="#10b981">
             <title>{fmtT(p.t)} UTC · {p.v.toPrecision(6)}</title>
@@ -127,6 +135,7 @@ function MiniPlot({
 
 export function ParamPlots({
   series,
+  proposed,
   excludedDates,
   timeline,
   view,
@@ -161,6 +170,10 @@ export function ParamPlots({
           origin={origin}
           view={view}
           committed={committed.map(({ t, row }) => ({ t, v: row[key] }))}
+          proposed={visible.flatMap(({ t, name }) => {
+            const row = proposed.get(name)
+            return row ? [{ t, v: row[key] }] : []
+          })}
           header={visible.flatMap(({ t, params }) => {
             const v = params[key]
             return typeof v === 'number' && Number.isFinite(v) ? [{ t, v }] : []
@@ -169,6 +182,7 @@ export function ParamPlots({
         />
       ))}
       <div className="mini-plot-legend">
+        {proposed.size > 0 && <span><i className="dot proposed" /> Smart-refra</span>}
         <span>
           <i className="dot committed" /> committed
         </span>

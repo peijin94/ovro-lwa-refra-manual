@@ -106,7 +106,7 @@ class CorrectionTable:
                 for time, row in self.rows.items()
             }
 
-    def commit(self, time: str, params: dict[str, float]) -> None:
+    def _ensure_columns(self) -> None:
         # Backfill *only* newly introduced columns. Existing blanks still
         # denote invalid fits and must never silently become valid zeros.
         for name, key in self.keys.items():
@@ -116,6 +116,18 @@ class CorrectionTable:
                     for row in self.raw:
                         row[key] = "0"
 
+    def add_new(self, proposals: dict[str, dict[str, float]]) -> None:
+        """Append only new times, preserving all existing rows in one atomic write."""
+        if set(proposals).intersection(self.rows):
+            raise ValueError("A proposed time is already committed. Reload and review the CSV.")
+        self._ensure_columns()
+        for time, params in proposals.items():
+            self.raw.append({self.keys["Time"]: time,
+                             **{self.keys[k]: f"{params[k]:.16e}" for k in PARAM_KEYS}})
+        self._save()
+
+    def commit(self, time: str, params: dict[str, float]) -> None:
+        self._ensure_columns()
         target = self.legacy.get(time, time)
         matches = [i for i, t in enumerate(self.times) if t == target]
         if matches:

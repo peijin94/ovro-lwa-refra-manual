@@ -13,6 +13,7 @@ async page => {
   const dense = Array.from({ length: 41 }, (_, i) => ({
     name: 'dense' + i + '.hdf',
     time: '2026-05-14T18:35:' + String(i).padStart(2, '0'),
+    smartProduct: 'mfs',
     params: { px0: i * 2 },
   }))
   let release
@@ -67,6 +68,19 @@ async page => {
           channelId: ch.id, level: 200000, points: [{ x: 0, y: 0 }, { x: 50, y: 100 }],
         }))
         return route.fulfill({ json: { channels: selected, contours, solarRadiusArcsec: 972 } })
+      }
+      case '/api/smart-refra': {
+        const { files: names, mode } = request.postDataJSON()
+        const events = names.map((filename, i) => {
+          const index = dense.findIndex(f => f.name === filename)
+          const manual = mode === 'csv' && index % 5 === 0
+          const time = dense[index].time
+          const params = { Time: time, px0: manual ? index * 2 : 100 + index, py0: 0, px1: 0, py1: 0 }
+          const status = manual ? 'manual' : mode === 'csv' ? 'tracked' : 'disk'
+          return JSON.stringify({ done: i + 1, total: names.length,
+            row: { time, filename, params, status, channels: 8, weight: .7, scatter: 50 } })
+        })
+        return route.fulfill({ contentType: 'application/x-ndjson', body: events.join('\n') + '\n' })
       }
       case '/api/auto-fit':
         await delayed
@@ -236,6 +250,36 @@ async page => {
     await tab.getByRole('button', { name: 'Zoom in', exact: true }).click()
     check(await blocks.count() === 21 && await committed.count() === 5, 'Zoom did not synchronize plots')
     check(await plot.locator('path').count() === 21, 'Header markers did not zoom')
+    const smart = tab.locator('.smart-panel')
+    await smart.locator('summary').click()
+    const run = smart.getByRole('button', { name: 'Run preview' })
+    const preview = smart.getByLabel('Preview', { exact: true })
+    const reference = smart.getByLabel('Smart-refra reference')
+    check(await reference.inputValue() === 'csv', 'Expected saved reference frames')
+    await run.click()
+    await smart.getByText('Save 16 new').waitFor()
+    check(await track.locator('.proposed').count() === 16 && await plot.locator('rect').count() === 16,
+      'Smart-refra did not respect zoom or plotted anchors as new estimates')
+    check(Number(await px.inputValue()) === 0, 'Smart preview changed a committed point')
+    await smart.getByText('Next proposal').click()
+    check(await file.inputValue() === 'dense1.hdf' && Number(await px.inputValue()) === 101,
+      'Next proposal did not show the tracked point')
+    await preview.uncheck()
+    check(Number(await px.inputValue()) !== 101, 'Preview toggle did not restore the previous values')
+    await preview.check()
+    await smart.getByText('Clear preview').click()
+    await file.selectOption('dense0.hdf')
+    await reference.selectOption('disk')
+    await smart.getByLabel('Smart-refra range').selectOption('all')
+    await run.click()
+    await smart.getByText('Save 32 new').waitFor()
+    check(Number(await px.inputValue()) === 0, 'Disk fit replaced a committed point')
+    await smart.getByText('Show fit').click()
+    check(Number(await px.inputValue()) === 100, 'Cannot inspect the disk fit')
+    await smart.getByText('Show saved').click()
+    check(Number(await px.inputValue()) === 0, 'Cannot restore saved fit')
+    await smart.getByText('Clear preview').click()
+    await smart.locator('summary').click()
     const pan = tab.getByRole('slider', { name: 'Timeline position' })
     await pan.press('End')
     check((await blocks.first().getAttribute('title')).startsWith('dense20.hdf'), 'Slider did not pan')
@@ -269,7 +313,7 @@ async page => {
       'An unrelated observing date was plotted or used for interpolation')
     await chart.getByText('No finite peaks').waitFor()
     check(await limits() === '0,0', 'Invalid range for a single channel')
-    return 'Peak spectrum, range cursors, channels, solar guides, context, interpolation, dates, zoom and pan passed'
+    return 'Smart-refra, peak spectrum, range cursors, channels, solar guides, context, interpolation, dates, zoom and pan passed'
   } finally {
     release()
     await tab.close()

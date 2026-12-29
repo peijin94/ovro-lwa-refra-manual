@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createApi, rememberPaths, storedPaths } from './api'
-import type { Api, ParamSeriesRow, Paths, Workspace } from './api'
+import type { Api, ParamSeriesRow, Paths, SmartRow, Workspace } from './api'
 import type { ChannelMeta, ChannelRange, MultiChannelData, Params } from './types'
 import { interpolateSeries } from './interp'
 import type { InterpMethod } from './interp'
@@ -11,6 +11,7 @@ import { ControlPadPanel } from './components/ControlPadPanel'
 import { CsvBrowser } from './components/CsvBrowser'
 import { FilePanel } from './components/FilePanel'
 import { SettingsPanel } from './components/SettingsPanel'
+import { SmartPanel } from './components/SmartPanel'
 import { ParamPlots } from './components/ParamPlots'
 import { TimelinePanel } from './components/TimelinePanel'
 import './App.css'
@@ -51,6 +52,10 @@ function App() {
   const [busy, setBusy] = useState(true)
   const [csvBrowserOpen, setCsvBrowserOpen] = useState(false)
   const [autoRunning, setAutoRunning] = useState(false)
+  const [smartRunning, setSmartRunning] = useState(false)
+  const [smartRows, setSmartRows] = useState<SmartRow[]>([])
+  const [preview, setPreview] = useState(true)
+  const [compareSaved, setCompareSaved] = useState(false)
   const autoRequest = useRef<AbortController | null>(null)
   const [interpOn, setInterpOn] = useState(false)
   const [interpMethod, setInterpMethod] = useState<InterpMethod>('linear')
@@ -81,7 +86,12 @@ function App() {
   const currentTime = fileTimes[currentIndex]?.time ?? null
   const hasPrevFile = currentIndex > 0
   const hasNextFile = currentIndex >= 0 && currentIndex < availableFiles.length - 1
-  const params = working ?? frameParams(fits, currentTime, interpOn ? interpMethod : null)
+  const visible = useMemo(() => new Set(timeline.items.filter(f => inRange(f.t, view)).map(f => f.name)), [timeline, view])
+  const proposed = useMemo(() => new Map(smartRows.flatMap(row =>
+    row.params && row.status !== 'manual' ? [[row.filename, row.params] as const] : [])), [smartRows])
+  const candidate = selectedFile && currentTime && (compareSaved || !committedTimes.has(currentTime)) && preview
+    ? proposed.get(selectedFile) : undefined
+  const params = working ?? candidate ?? frameParams(fits, currentTime, interpOn ? interpMethod : null)
 
   const cancelAuto = useCallback(() => {
     autoRequest.current?.abort()
@@ -91,6 +101,7 @@ function App() {
 
   const selectFile = useCallback((name: string | null) => {
     cancelAuto()
+    setCompareSaved(false)
     setWorking(null)
     setSelectedFile(name)
     const item = timeline.items.find(f => f.name === name)
@@ -175,6 +186,8 @@ function App() {
       const next = await createApi(paths).workspace()
       rememberPaths(next)
       setWorkspace(next)
+      setSmartRows([])
+      setSmartRunning(false)
       setDataRoot(next.dataRoot)
       const keepFile = next.dataRoot === appliedDataRoot && next.files.some((f) => f.name === selectedFile)
       selectFile(keepFile ? selectedFile : next.files[0]?.name ?? null)
@@ -195,7 +208,7 @@ function App() {
     setInterpOn(on)
     setInterpMethod(method)
     if (on && currentTime && !committedTimes.has(currentTime)) setWorking(null)
-    if (!on) setWorking(params)
+    if (!on && !candidate) setWorking(params)
   }
 
   const handleApplyDataRoot = () => {
@@ -248,8 +261,11 @@ function App() {
 
   const handleCommit = () => {
     if (!selectedFile) return
+    if (compareSaved && !window.confirm('Replace the saved correction for this frame with the displayed values?')) return
     void writeAndRefresh(async () => {
       await api.commit(selectedFile, params)
+      if (smartRows.some(row => row.time === currentTime && row.status === 'manual')) setSmartRows([])
+      setCompareSaved(false)
       setWorking(null)
     })
   }
@@ -258,7 +274,20 @@ function App() {
     if (!selectedFile || !window.confirm(`Remove the committed row for ${selectedFile}?`)) return
     void writeAndRefresh(async () => {
       await api.uncommit(selectedFile)
+      setSmartRows([])
+      setCompareSaved(false)
       setWorking(interpOn ? null : params)
+    })
+  }
+
+  const handleSmartSave = (rows: SmartRow[]) => {
+    const count = rows.filter(row => row.status.startsWith('linear_')).length
+    const fallback = count ? `\n${count} of ${rows.length} use linear interpolation.` : ''
+    if (!window.confirm(`Add ${rows.length} new Smart-refra rows to ${outputFile}?${fallback}\nExisting rows and HDF headers will stay unchanged.`)) return
+    void writeAndRefresh(async () => {
+      await api.commitSmart(rows, smartRows.filter(row => row.status === 'manual'))
+      setSmartRows([])
+      setCompareSaved(false)
     })
   }
 
@@ -303,6 +332,7 @@ function App() {
             onCommit={handleCommit}
             onAuto={handleAutoFit}
             autoRunning={autoRunning}
+            smartRunning={smartRunning}
             onUncommit={handleUncommit}
             selectedFile={selectedFile}
             observationTime={currentTime}
@@ -310,7 +340,19 @@ function App() {
             hasNextFile={hasNextFile}
             onPrevFile={() => selectFile(availableFiles[currentIndex - 1])}
             onNextFile={() => selectFile(availableFiles[currentIndex + 1])}
-          />
+          >
+            <SmartPanel key={JSON.stringify([appliedDataRoot, outputFile])}
+              api={api} files={fileTimes} selected={fileTimes[currentIndex]}
+              visible={visible} committed={committedTimes} results={smartRows}
+              preview={preview} edited={working !== null} compareSaved={compareSaved}
+              onPreview={show => { setPreview(show); setCompareSaved(false) }}
+              onCompare={() => { setPreview(true); setCompareSaved(!compareSaved) }}
+              onReset={() => { cancelAuto(); setWorking(null); setPreview(true) }}
+              onRunning={active => { if (active) cancelAuto(); setSmartRunning(active) }}
+              onResults={rows => { setSmartRows(rows); setPreview(true); setCompareSaved(false) }}
+              onSave={handleSmartSave} onSelect={selectFile}
+            />
+          </ControlPadPanel>
           <div className="panel header-panel">
             <div className="panel-title">Headers</div>
             <div className="header-buttons">
@@ -352,6 +394,7 @@ function App() {
             onViewChange={setZoom}
             selectedFile={selectedFile}
             committedTimes={committedTimes}
+            proposed={proposed}
             onSelectFile={selectFile}
           />
         </div>
@@ -368,6 +411,7 @@ function App() {
           />
           <ParamPlots
             series={fits}
+            proposed={proposed}
             excludedDates={paramSeries.length - fits.length}
             timeline={timeline}
             view={view}

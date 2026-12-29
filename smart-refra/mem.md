@@ -2,9 +2,15 @@
 
 **Design memo and small archive experiment · 28 December 2026 UTC**
 
-Start by measuring **how the image moves between nearby times at the same frequency**. Then use the most reliable views of the extended radio disk to determine **the absolute position offset**. Solve both problems together over a sequence. This gives a bright frame a way to contribute even when its own disk center is unreliable.
+Start by measuring **how distinct regions move between nearby times at the same frequency**. Use the most reliable views of the extended radio disk to determine **the absolute position offset**. Give more weight to motion shared by several independent regions. A bright feature can move differently in every band, even when its apparent motion fits the refraction law.
 
-The first deliverable should be a correction table and a confidence report. The current manual tool can inspect and edit that table. Leave Level 1 data untouched. The measurements below test part of this idea. A complete automatic solver remains to be built.
+**[May 14 manual comparison](may14.md)**. With 18 manual anchors withheld one at a time, the median difference at 50 MHz was 19.6″ for interpolation between adjacent anchors, 36.1″ after adding MFS tracking and 38.9″ after adding fine-channel tracking. Use interpolation as the baseline between trusted anchors. Require independent spatial evidence before allowing the radio images to change that prediction.
+
+## Current prototype
+
+[track.py](track.py) writes a proposed correction CSV and a quality table. Without manual input, it finds candidate disk references and estimates shifts between them. With a manual table, only the supplied anchors set the absolute position. [External observer benchmark and commands](external.md) documents the tests on 15 sessions and the independent May 14 check.
+
+The new tracker estimates the departure from interpolation separately in each frequency. A source moving at constant velocity at a given frequency cancels from that calculation even if every other frequency has a different velocity. The tracker checks consistency across bands, brightness cuts and anchor displacements before modifying the dispersive term. A single accelerating source can still mimic refraction. Independent region tracking remains future work.
 
 ## Spatial and temporal pilot
 

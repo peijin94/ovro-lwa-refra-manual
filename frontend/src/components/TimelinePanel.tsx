@@ -9,11 +9,12 @@ type TimelinePanelProps = {
   onViewChange: (view: TimeRange | null) => void
   selectedFile: string | null
   committedTimes: Set<string>
+  proposed: ReadonlyMap<string, unknown>
   onSelectFile: (filename: string) => void
 }
 
 export function TimelinePanel({
-  timeline, view, onViewChange, selectedFile, committedTimes, onSelectFile,
+  timeline, view, onViewChange, selectedFile, committedTimes, proposed, onSelectFile,
 }: TimelinePanelProps) {
   const { items, origin } = timeline
   const track = useRef<HTMLDivElement>(null)
@@ -127,6 +128,7 @@ export function TimelinePanel({
             })}
             {visible.map((item, i) => {
               const committed = committedTimes.has(item.time)
+              const proposal = !committed && proposed.has(item.name)
               const active = item.name === selectedFile
               const gap = Math.min(item.t - (visible[i - 1]?.t ?? -Infinity),
                 (visible[i + 1]?.t ?? Infinity) - item.t)
@@ -135,9 +137,9 @@ export function TimelinePanel({
                 <button
                   key={item.name}
                   type="button"
-                  title={`${item.name} · ${item.time} UTC${committed ? ' (committed)' : ''}`}
+                  title={`${item.name} · ${item.time} UTC${committed ? ' (committed)' : proposal ? ' (Smart-refra)' : ''}`}
                   aria-current={active ? 'true' : undefined}
-                  className={`timeline-block${committed ? ' committed' : ' pending'}${active ? ' selected' : ''}`}
+                  className={`timeline-block${committed ? ' committed' : proposal ? ' proposed' : ' pending'}${active ? ' selected' : ''}`}
                   style={{ left: `${position(item.t, view) * 100}%`, width: blockWidth }}
                   onClick={() => onSelectFile(item.name)}
                 />

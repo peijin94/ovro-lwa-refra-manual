@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import traceback
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Dict, List, Literal, Tuple
@@ -14,9 +16,9 @@ import numpy as np
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, FiniteFloat
+from pydantic import BaseModel, Field, FiniteFloat
 from skimage import measure
 
 from auto_fit import refraction_fit_param
@@ -24,6 +26,7 @@ from corrections import CorrectionTable, PARAM_KEYS, filename_time, normalize_ti
 from solar_context import nearest
 from util import recover_fits_from_h5
 
+smart_refra = import_module("smart-refra.track")
 DATA_DIR = Path(__file__).parent / "data"
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
 DEFAULT_OUTFILE = Path(os.getenv("OUTFILE", "manual_corr.csv"))
@@ -294,6 +297,22 @@ class CommitParamsRequest(UpdateHeaderRequest):
   py1: FiniteFloat
 
 
+class SmartRequest(BaseModel):
+  files: list[str] = Field(min_length=1)
+  mode: Literal["disk", "csv"]
+  maxSpan: FiniteFloat = Field(default=smart_refra.MAX_SPAN, gt=0)
+  maxGap: FiniteFloat | None = Field(default=None, gt=0)
+
+
+class Proposal(CommitParamsRequest):
+  time: str
+
+
+class SmartCommit(BaseModel):
+  rows: list[Proposal] = Field(min_length=1)
+  anchors: list[Proposal] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class Paths:
   root: Path
@@ -389,7 +408,9 @@ def _file_info(path: Path, version: tuple[int, ...]):
     date = date.decode("ascii", errors="replace")
   time = normalize_time(str(date)) or filename_time(path.name)
   params = {k: _finite_or_none(header.get(k)) for k in PARAM_KEYS}
-  return {"name": path.name, "time": time, "params": params}
+  product = next((p for p in ("mfs", "fch") if f".lev1_{p}_" in path.name
+                  and path.name.endswith("image_I.hdf")), None)
+  return {"name": path.name, "time": time, "params": params, "smartProduct": product}
 
 
 def _catalog(root: Path):
@@ -545,6 +566,82 @@ def _finite_or_none(v: Any) -> float | None:
 def _solar_radius_arcsec(meta) -> float | None:
   radius = _finite_or_none((meta.get("header") or {}).get("RSUN_OBS"))
   return radius if radius is not None and radius > 0 else None
+
+
+def _smart_inputs(paths: Paths, names: list[str]):
+  catalog = _catalog(paths.root)
+  by_name = {f["name"]: f for f in catalog}
+  if any(n not in by_name or not by_name[n]["time"] for n in names):
+    raise HTTPException(422, "Choose timestamped files in the selected folder.")
+  products = {by_name[n]["smartProduct"] for n in names}
+  if None in products or len(products) != 1:
+    raise HTTPException(422, "Choose one Level 1 Stokes I series, MFS or FCH.")
+  times = {n: by_name[n]["time"] for n in names}
+  if len(set(times.values())) != len(names):
+    raise HTTPException(422, "Smart-refra requires one file per observation time.")
+  return catalog, times
+
+
+@app.post("/api/smart-refra")
+def preview_smart_refra(req: SmartRequest, paths: Selection):
+  """Stream read-only progress and estimates. Disconnecting stops iteration."""
+  catalog, times = _smart_inputs(paths, req.files)
+  obs = sorted((t, paths.root / n) for n, t in times.items())
+  filenames = {time: path.name for time, path in obs}
+  manual = None
+  if req.mode == "csv":
+    with _csv_lock:
+      manual = _table(paths, catalog).rows
+    if sum(t in manual for t in times.values()) < 2:
+      raise HTTPException(422, "Select a range with at least two committed anchors.")
+
+  # Limit the image cache to this run. Different tabs can process different
+  # versions of a file, and a later run must see any header changes.
+  @lru_cache(maxsize=4)
+  def loader(path):
+    with _hdf_lock:
+      return smart_refra.load_image(path)
+
+  def events():
+    total = len(obs) * (2 if manual is None else 1)
+    try:
+      steps = smart_refra.steps(obs, manual, req.maxSpan, req.maxGap, loader)
+      for i, (time, result) in enumerate(steps):
+        event = {"done": i + 1, "total": total}
+        if result is not None:
+          params = result.csv_row(time) if result.ab is not None else None
+          metrics = {key: _finite_or_none(getattr(result, key))
+                     for key in ("weight", "departure", "scatter", "closure", "split")}
+          event["row"] = {"time": time, "filename": filenames[time],
+                          "status": result.status, "channels": result.channels,
+                          "params": params, **metrics}
+        yield json.dumps(event, allow_nan=False) + "\n"
+    except Exception as exc:
+      yield json.dumps({"error": str(exc)}) + "\n"
+    finally:
+      loader.cache_clear()
+
+  return StreamingResponse(events(), media_type="application/x-ndjson",
+                           headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/smart-refra/commit")
+def commit_smart_refra(req: SmartCommit, paths: Selection):
+  inputs = req.rows + req.anchors
+  catalog, times = _smart_inputs(paths, [row.filename for row in inputs])
+  if any(times[row.filename] != row.time for row in inputs):
+    raise HTTPException(409, "Observation time changed. Reload before saving.")
+  with _csv_lock:
+    table = _table(paths, catalog)
+    for anchor in req.anchors:
+      saved = table.rows.get(anchor.time)
+      if not saved or any(saved[k] != getattr(anchor, k) for k in PARAM_KEYS):
+        raise HTTPException(409, "A CSV anchor changed. Reload and rerun Smart-refra.")
+    try:
+      table.add_new({row.time: {k: getattr(row, k) for k in PARAM_KEYS} for row in req.rows})
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+  return {"added": len(req.rows)}
 
 
 @app.post("/api/auto-fit")

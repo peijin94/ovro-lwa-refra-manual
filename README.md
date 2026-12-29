@@ -52,7 +52,7 @@ This starts the backend at `http://127.0.0.1:8989` and opens it in your default 
 - `PORT=8080 python starter.py` (or `--port 8080`) — run on a different port.
 - `python starter.py --no-browser` — don't open a browser on startup.
 
-Then follow the User Guide below: pick a file, align the contours with **Auto** or the P0/P1 joysticks, **Commit** each frame, and optionally push the table back with **Update header(s)**.
+Use **Auto** or the P0/P1 joysticks for one frame, or open [Smart-refra](#smart-refra-for-a-time-series) for a time series. Review and save the corrections before using **Update header(s)**.
 
 ---
 
@@ -86,12 +86,24 @@ Three columns: controls left, plots middle, files + fit history right.
 - **Fit series** shares the timeline's visible UTC range. Each plot shows committed CSV values in green, the current working value in cyan, and HDF header values as orange triangles. Hover over a green point to inspect its value. The plots and interpolation exclude CSV rows from dates absent from the loaded observations. The original CSV remains intact.
   - **Interpolate** estimates uncommitted frames using linear, last-value, or spline interpolation. It uses eligible rows even when they are outside the zoomed view.
 
+### Smart-refra for a time series
+
+1. Select a Level 1 Stokes I HDF file (`.lev1_mfs_…image_I.hdf` or `.lev1_fch_…image_I.hdf`). Expand **Smart-refra** below **Auto**. **Timeline view** processes the visible interval, including both endpoints. **Full series** includes every timestamped file of the selected product in the folder. Each timestamp must be unique within the product.
+2. Choose **CSV anchors** when you have already committed reliable corrections on either side of the interval. This is the default when at least two frames are committed and others need estimates. **Auto disk** searches for quiet, extended disks independently of the CSV. Bright off-limb structures can bias the disk center. Inspect the anchors before trusting the result.
+3. **Span** limits the time between bounding anchors to 20 minutes by default. **Gap** limits the separation of adjacent observations. Auto uses 60 seconds for at least 10 frames with median cadence ≤30.5 seconds, or the span limit for sparser runs. The tracker skips long gaps and never extrapolates.
+4. Click **Run preview**. You can cancel during processing. Purple blocks on the timeline and squares on the fit plots mark proposals. **Next proposal** steps through unsaved estimates. Toggle **Preview** to compare the contours with the previous alignment. Saved values take precedence. **Show fit** and **Show saved** let you compare an independent estimate on a committed frame.
+5. Check the run summary and the current frame's offset at 50 MHz. **Tracked** means the tracker compared the same physical bands across time and applied a weighted correction to the frequency-dependent term. The weight reports how much of the measured deviation was used. **Linear** means the tracker used interpolation alone because the motion, band coverage or grid failed a check. The displayed channel range, SNR filter and cadence affect the contours only.
+6. Use **CSV ↓** for the original estimates including anchors and **Quality ↓** for the per-frame diagnostics. Adjust an individual proposal with P0/P1 and **Commit** it, or use **Save N new** to append all remaining estimates, including linear fallbacks. Batch saving preserves existing corrections and refuses conflicting writes. **Clear preview** discards the run. Only the separate header buttons write to HDF files.
+
+See the [tracker](smart-refra/track.py) and [manual comparison](smart-refra/external.md) for the method and its limitations.
+
 ### Param sources
 
-Three copies of the params exist, and the UI keeps them visually distinct:
+The UI distinguishes four sources of correction values.
 
 - **Committed** — rows in the output CSV. Shown in green in Fit series and on the timeline. Reload the page after external edits or changes from another tab.
 - **Working** — the P0/P1 values in the frontend. Edits, joystick drags, and **Auto** only touch these (cyan dot); they vanish on reload unless committed.
+- **Smart-refra** — temporary series estimates in purple. A working edit takes precedence over a preview. Switching folders or tables clears the proposals.
 - **Header** — `PX0/PY0/PX1/PY1` attributes inside each HDF file, written by **Update header(s)** from committed rows and plotted as orange triangles.
 
 ### Step-by-step: Obtaining and saving px0, py0, px1, py1

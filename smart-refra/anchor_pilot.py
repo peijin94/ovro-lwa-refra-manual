@@ -76,23 +76,23 @@ def segments(data):
         yield ix, seconds[ix] - seconds[ix[0]]
 
 
-def prepare(img):
+def prepare(img, cap=4e5):
     valid = np.isfinite(img)
     if not valid.any():
         return None
-    a = np.where(valid, img - np.median(img[valid]), 0).clip(0, 4e5)
+    a = np.where(valid, img - np.median(img[valid]), 0).clip(0, cap)
     if not np.any(a):
         return None
     window = np.outer(tukey(a.shape[0], .25), tukey(a.shape[1], .25))
     return np.fft.fft2(a * window)
 
 
-def measure(later, earlier, scale, origin_delta):
+def measure(later, earlier, scale, origin_delta, max_error=.6):
     if earlier is None or later is None:
         return None
     shift, error, _ = phase_cross_correlation(
         later, earlier, space='fourier', normalization=None, upsample_factor=20)
-    if not np.isfinite(error) or error > .6 or np.any(abs(shift) >= np.array(later.shape) / 4):
+    if not np.isfinite(error) or error > max_error or np.any(abs(shift) >= np.array(later.shape) / 4):
         return None
     return shift[::-1] * scale + origin_delta
 

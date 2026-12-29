@@ -1061,3 +1061,68 @@ button:focus-visible {
   opacity: 0.55;
   cursor: wait;
 }
+
+/* Smart-refra proposals are distinct from committed and working points. */
+.timeline-block.proposed,
+.mini-plot-legend .dot.proposed {
+  background: #bc9aff;
+  border-radius: 2px;
+}
+
+.mini-plot-legend { flex-wrap: wrap; }
+
+.smart-panel {
+  border: 1px solid #423961;
+  border-radius: .55rem;
+  background: #1c1e34;
+  color: #c1cbe1;
+  font-size: .76rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.smart-panel summary, .smart-line, .smart-panel label {
+  display: flex;
+  align-items: center;
+  gap: .42rem;
+}
+
+.smart-panel summary {
+  cursor: pointer;
+  padding: .52rem .65rem;
+  color: #d5bbff;
+  font-size: .85rem;
+  font-weight: 600;
+}
+
+.smart-panel summary::-webkit-details-marker { display: none; }
+.smart-panel summary span { margin-left: auto; font-size: .74rem; color: #b5bed5; font-weight: 400; }
+.smart-panel summary::after { content: '⌄'; line-height: 1; font-size: 1rem; }
+.smart-panel[open] summary::after { transform: rotate(180deg); }
+
+.smart-body {
+  padding: .1rem .65rem .65rem;
+  display: grid;
+  gap: .55rem;
+  overflow-wrap: anywhere;
+}
+
+.smart-body progress { width: 100%; }
+.smart-body progress, .smart-body input { accent-color: #bc9aff; }
+.smart-line { justify-content: space-between; flex-wrap: wrap; }
+.smart-line label { gap: .3rem; }
+.smart-line select, .smart-line input[type=number], .smart-body button {
+  border: 1px solid #414861;
+  border-radius: .35rem;
+  background: #101628;
+  color: #e2e8f0;
+  padding: .32rem .4rem;
+  font-size: .75rem;
+}
+.smart-line select { flex: 1; min-width: 7rem; }
+.smart-line input[type=number] { width: 3.25rem; }
+.smart-panel .smart-primary { background: #c5aeff; border-color: #c5aeff; color: #17142b; font-weight: 650; }
+.smart-body button:disabled { opacity: .5; cursor: default; }
+.smart-body button:hover:not(:disabled) { border-color: #d5bbff; filter: brightness(1.14); }
+.smart-panel [role=alert] { color: #ffb4ae; }
+.smart-current { padding: .48rem; border-radius: .35rem; background: #101628; }
+.smart-current strong { color: #d5bbff; }

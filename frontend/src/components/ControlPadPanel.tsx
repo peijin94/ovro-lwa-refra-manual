@@ -2,6 +2,8 @@ import type { Params } from '../types'
 import { Joystick } from './Joystick'
 
 type ControlPadPanelProps = {
+  children: React.ReactNode
+  smartRunning: boolean
   params: Params
   onChangeParams: (params: Params) => void
   onCommit: () => void
@@ -17,6 +19,8 @@ type ControlPadPanelProps = {
 }
 
 export function ControlPadPanel({
+  children,
+  smartRunning,
   params,
   onChangeParams,
   onCommit,
@@ -66,11 +70,11 @@ export function ControlPadPanel({
           className="auto-button"
           title="Auto-fit refraction params from quiet-Sun centers"
           onClick={onAuto}
-          disabled={!selectedFile || autoRunning}
+          disabled={!selectedFile || autoRunning || smartRunning}
         >
           {autoRunning ? 'Auto…' : 'Auto'}
         </button>
-        <button type="button" className="commit-button" onClick={onCommit} disabled={!observationTime || autoRunning}>
+        <button type="button" className="commit-button" onClick={onCommit} disabled={!observationTime || autoRunning || smartRunning}>
           Commit
         </button>
         <button
@@ -78,11 +82,12 @@ export function ControlPadPanel({
           className="uncommit-button"
           title="Remove the committed CSV row for this file"
           onClick={onUncommit}
-          disabled={!observationTime}
+          disabled={!observationTime || smartRunning}
         >
           Un-commit
         </button>
       </div>
+      {children}
       <Joystick
         label="P0"
         x={params.px0}
