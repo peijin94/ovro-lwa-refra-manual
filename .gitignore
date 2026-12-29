@@ -14,6 +14,7 @@ __pycache__/
 # Local datasets and generated results at any depth
 data/
 results/
+context/
 
 # Output correction table (user-generated)
 *.csv

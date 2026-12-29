@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any, Dict, List, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Tuple
 from urllib.parse import quote, unquote
 
 import h5py
@@ -21,6 +21,7 @@ from skimage import measure
 
 from auto_fit import refraction_fit_param
 from corrections import CorrectionTable, PARAM_KEYS, filename_time, normalize_time
+from solar_context import nearest
 from util import recover_fits_from_h5
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -411,6 +412,16 @@ def workspace(paths: Selection):
 @app.get("/api/file-times")
 def file_times(paths: Selection):
   return {"files": _catalog(paths.root)}
+
+
+@app.get("/api/context")
+def solar_context(paths: Selection, filename: str, source: Literal["aia304", "lasco-c2"]):
+  """Fetch one layer so a slow or missing source doesn't block the other."""
+  time = _observation_time(paths.root, filename)
+  try:
+    return nearest(paths.root, source, time).payload()
+  except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+    raise HTTPException(502, f"Cannot load {source} for {time} UTC: {exc}") from exc
 
 
 @app.get("/api/param-series")

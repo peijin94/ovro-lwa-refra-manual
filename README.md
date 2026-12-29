@@ -79,6 +79,8 @@ Three columns: controls left, plots middle, files + fit history right.
 - **Headers** (left, below Control): **Update header** writes the current file's CSV-committed row into its HDF header (`PX0/PY0/PX1/PY1`); **Update all headers** does this for every file with a CSV row.
 - **Settings** (left): Contour value (slider 0–1e6) and power-index (slider −1–1), each with an exact-entry field; Draw Sun, SNR > 10, channel range, channel cadence.
 - **Contour** shows multi-channel contours with the current correction applied. “Draw Sun R⊙” displays the fixed X = 0 and Y = 0 axes and a dotted optical limb using the observation’s `RSUN_OBS` (960″ fallback). Bright emission near or beyond the limb can bias the fitted center. Compare opposing arcs of the diffuse radio disk, whose extent can vary with frequency.
+  - Enable **Load context** to place the nearest available AIA 304 Å and LASCO C2 images behind the contours. Check the two UTC timestamps below the plot. The instruments have different cadences, so consecutive radio frames can share a background. The P0/P1 controls move only the radio contours.
+  - The first lookup for each time and instrument uses the [Helioviewer API](https://api.helioviewer.org/docs/v2/api/index.html). Only the UTC and instrument ID go to Helioviewer. The app stores the timing metadata and original JPEG 2000 files in `{data folder}/../context/`. For example, `hdf/fch-I/` and `hdf/mfs-I/` share `hdf/context/`. Cached matches work offline. If a layer is unavailable, hover over its status for details.
 - **Timeline** shows one block per file at its UTC observation time, using `DATE-OBS` or the filename timestamp as a fallback. Green marks committed frames, hollow blocks mark pending frames, and a cyan outline marks the current frame. Click a block to switch files.
   - Scroll over the track to zoom at the pointer, or use **+** and **−**. Drag the track, scroll horizontally, or slide the bar below it to pan.
   - **Locate frame** returns to the selected file after you pan away. **All** restores the full range. Zooming and panning preserve the active frame and working coefficients.
@@ -103,7 +105,7 @@ Three copies of the params exist, and the UI keeps them visually distinct:
 2. **Tune contour display (Settings)**  
    - **Contour value**: Base contour level (blur to apply).  
    - **Power-index**: Exponent for scaling level with frequency (blur to apply).  
-   - **Channel range** is inclusive. **SNR > 10** keeps channels whose peak exceeds ten times the RMS in the upper-right corner (10% of each axis). **Channel cadence** is applied once to the remaining channels. A cadence of 5 shows the first, sixth, eleventh, and so on.
+   - **Channel range** is inclusive. The range stays selected when the next frame has the same number of channels. A change in channel count restores the default range. **SNR > 10** keeps channels whose peak exceeds ten times the RMS in the upper-right corner (10% of each axis). **Channel cadence** is applied once to the remaining channels. A cadence of 5 shows the first, sixth, eleventh, and so on.
    Use these so the contours are visible and not too crowded.
 
 3. **Align contours with P0 and P1 (Control)**  

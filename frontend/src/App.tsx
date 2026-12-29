@@ -57,7 +57,9 @@ function App() {
   const [working, setWorking] = useState<Params | null>(null)
   const [contourValue, setContourValue] = useState(2e5)
   const [valuePowerIndex, setValuePowerIndex] = useState(-0.1)
-  const [channelRange, setChannelRange] = useState<ChannelRange>({ start: 0, end: 0 })
+  const [{ count: channelCount, range: channelRange }, setChannels] = useState<{
+    count: number; range: ChannelRange
+  }>({ count: 0, range: { start: 0, end: 0 } })
   const [channelCadence, setChannelCadence] = useState(5)
   const [drawSun, setDrawSun] = useState(true)
   const [snrFilter, setSnrFilter] = useState(true)
@@ -135,7 +137,11 @@ function App() {
     api.channels(selectedFile, signal).then(({ channels }) => {
       if (signal.aborted) return
       setCatalog({ api, file: selectedFile, channels })
-      setChannelRange({ start: Math.floor(0.2 * channels.length), end: Math.max(0, channels.length - 1) })
+      // Ignore the temporarily empty catalog while switching frames.
+      const count = channels.length
+      setChannels(prev => prev.count === count ? prev : {
+        count, range: { start: Math.floor(0.2 * count), end: Math.max(0, count - 1) },
+      })
     }).catch((err) => {
       if (!signal.aborted) window.alert(`Failed to load channels. ${err}`)
     })
@@ -327,10 +333,10 @@ function App() {
             valuePowerIndex={valuePowerIndex}
             onChangeValuePowerIndex={setValuePowerIndex}
             channelRange={channelRange}
-            onChangeChannelRange={setChannelRange}
+            onChangeChannelRange={range => setChannels(prev => ({ ...prev, range }))}
             channelCadence={channelCadence}
             onChangeChannelCadence={setChannelCadence}
-            maxChannelIndex={Math.max(0, channelCatalog.length - 1)}
+            maxChannelIndex={Math.max(0, channelCount - 1)}
             drawSun={drawSun}
             onChangeDrawSun={setDrawSun}
             snrFilter={snrFilter}
@@ -338,7 +344,8 @@ function App() {
           />
         </div>
         <div className="col-mid">
-          <ContourPanel data={channelCatalog.length ? contourData : EMPTY_DATA} params={params} drawSun={drawSun} />
+          <ContourPanel api={api} selectedFile={selectedFile}
+            data={channelCatalog.length ? contourData : EMPTY_DATA} params={params} drawSun={drawSun} />
           <TimelinePanel
             timeline={timeline}
             view={view}

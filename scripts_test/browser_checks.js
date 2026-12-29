@@ -17,6 +17,7 @@ async page => {
   }))
   let release
   const delayed = new Promise(resolve => { release = resolve })
+  const contextRequests = []
   await tab.route('**/api/**', async route => {
     const request = route.request()
     const url = new URL(request.url())
@@ -39,6 +40,21 @@ async page => {
         return route.fulfill({ json: { dataRoot, outputFile: '/test.csv', files, rows } })
       case '/api/channel-list':
         return route.fulfill({ json: { channels } })
+      case '/api/context': {
+        const filename = url.searchParams.get('filename')
+        const source = url.searchParams.get('source')
+        contextRequests.push([filename, source])
+        if (filename === 'frame0.hdf' && source === 'lasco-c2') await delayed
+        if (filename === 'frame2.hdf' && source === 'lasco-c2') {
+          return route.fulfill({ status: 502, json: { detail: 'Offline' } })
+        }
+        const size = source === 'aia304' ? 2400 : 12000
+        return route.fulfill({ json: {
+          time: files.find(f => f.name === filename).time,
+          image: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg"/%3E',
+          width: size, height: size, left: -size / 2, top: size / 2,
+        } })
+      }
       case '/api/contours': {
         const selected = url.searchParams.get('channels').split(',').map(i => channels[Number(i)])
         const contours = selected.map(ch => ({
@@ -84,6 +100,14 @@ async page => {
     check(await committed.count() === 2, 'Unrelated CSV date compressed the fit series')
     const xs = await committed.evaluateAll(cs => cs.map(c => c.cx.baseVal.value))
     check(Math.abs(xs[1] - xs[0]) > 200, 'Fit series does not use the full observation range')
+    check(!contextRequests.length, 'Context must be opt-in')
+    await tab.getByTitle('Channel range start').fill('11')
+    await tab.getByTitle('Channel range end').fill('21')
+    const toggle = tab.getByLabel('Load context')
+    await toggle.check()
+    const context = tab.locator('.solar-context image')
+    await context.first().waitFor()
+    check(await context.count() === 1, 'AIA waited for slow C2')
     const started = tab.waitForRequest('**/api/auto-fit')
     await tab.getByRole('button', { name: 'Auto', exact: true }).click()
     await started
@@ -92,6 +116,20 @@ async page => {
     await tab.getByLabel('Interpolate').check()
     await tab.waitForLoadState('networkidle')
     check(Math.abs(Number(await px.inputValue()) - 20) < 0.0001, 'Stale fit or bad interpolation')
+    check(await indices() === '11,16,21', 'Same channel count reset the manual range')
+    const images = await context.evaluateAll(nodes => nodes.map(node =>
+      ['x', 'y', 'width', 'height'].map(attr => Number(node.getAttribute(attr)))))
+    check(JSON.stringify(images) === '[[-6000,-6000,12000,12000],[-1200,-1200,2400,2400]]',
+      'Wrong context layer order or registration')
+    const status = tab.locator('.context-status')
+    check((await status.innerText()).split('18:38:06.1000001').length === 3,
+      'Wrong or stale context timestamp')
+    await tab.getByTitle('Next file').click()
+    await status.getByText(/Unavailable/).waitFor()
+    await context.first().waitFor()
+    check(await context.count() === 1, 'Failed C2 hid AIA or kept previous layer')
+    await toggle.uncheck()
+    check(await context.count() === 0, 'Disabled context stayed on screen')
     const root = tab.getByLabel('Data folder', { exact: true })
     await root.fill('/second')
     await root.press('Enter')

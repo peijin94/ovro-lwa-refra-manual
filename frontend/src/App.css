@@ -73,6 +73,31 @@
   display: block;
 }
 
+.context-toggle,
+.context-status {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+}
+
+.context-toggle {
+  cursor: pointer;
+}
+
+.context-status {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 0.6rem;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: #b1bfd0;
+}
+
+.context-status [title] {
+  color: #fbbf24;
+}
+
 .controls-root {
   display: flex;
   flex-direction: column;

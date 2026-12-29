@@ -3,6 +3,16 @@ import type { ChannelMeta, MultiChannelData, Params } from './types'
 export type HeaderParams = { [K in keyof Params]: number | null }
 export type FileTimeInfo = { name: string; time: string | null; params: HeaderParams }
 export type ParamSeriesRow = Params & { Time: string }
+export type ContextSource = 'aia304' | 'lasco-c2'
+export type ContextImage = {
+  time: string
+  image: string
+  /** North-up image edges and dimensions in helioprojective arcseconds. */
+  left: number
+  top: number
+  width: number
+  height: number
+}
 export type Paths = { dataRoot: string; outputFile: string }
 export type Workspace = Paths & { files: FileTimeInfo[]; rows: ParamSeriesRow[] }
 export type BrowseResult = {
@@ -52,6 +62,8 @@ export function createApi({ dataRoot, outputFile }: Paths) {
       request<BrowseResult>('browse?' + new URLSearchParams({ path }), undefined, signal),
     channels: (filename: string, signal: AbortSignal) =>
       request<{ channels: ChannelMeta[] }>('channel-list?' + new URLSearchParams({ filename }), undefined, signal),
+    context: (filename: string, source: ContextSource, signal: AbortSignal) =>
+      request<ContextImage>('context?' + new URLSearchParams({ filename, source }), undefined, signal),
     contours: (filename: string, contour: number, power: number, indices: number[], signal: AbortSignal) => {
       const params = new URLSearchParams({
         filename,

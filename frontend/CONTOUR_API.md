@@ -72,3 +72,20 @@ The coefficients describe the apparent displacement of the Sun. The app renders 
 joystick controls `px0` and `py0` (large range ~[-2e19, 2e19]) and the P1
 joystick controls `px1` and `py1` (range ~[-3000, 3000]).
 
+
+### Optional context images
+
+Request `GET /api/context?filename=<file>&source=aia304` and the same endpoint
+with `source=lasco-c2` independently. Each lookup uses the selected radio
+frame's observation time. It returns a grayscale PNG data URI in `image`, the
+matched UTC in `time`, and the image's sky extent in arcseconds. `left` and
+`top` give the upper-left outer edge. `width` and `height` are positive.
+Use `(left, -top)` in a downward-positive SVG with the same angular units.
+The backend uses the FITS plate scale, keeping apparent angles on the same
+scale as the radio contours. The JP2s are already north-up.
+
+The [Helioviewer API](https://api.helioviewer.org/docs/v2/api/index.html)
+supplies SDO/AIA 304 Å (13) and SOHO/LASCO C2 (4). A failed layer returns an
+error independently of the other image and the radio contours. The client
+drops stale responses when switching files, switching folders or turning
+context off.

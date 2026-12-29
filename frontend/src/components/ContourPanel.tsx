@@ -1,12 +1,47 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as d3 from 'd3'
+import type { Api, ContextImage, ContextSource } from '../api'
 import type { MultiChannelData, Params } from '../types'
 
 type ContourPanelProps = {
+  api: Api
+  selectedFile: string | null
   data: MultiChannelData
   params: Params
   drawSun: boolean
 }
+
+type ContextRequest = { api: Api; file: string }
+type Layer = { request: ContextRequest; image?: ContextImage; error?: string }
+
+function useLayer(request: ContextRequest | null, source: ContextSource) {
+  const [layer, setLayer] = useState<Layer | null>(null)
+  useEffect(() => {
+    if (!request) return
+    const controller = new AbortController()
+    const { signal } = controller
+    request.api.context(request.file, source, signal).then(image => {
+      if (!signal.aborted) setLayer({ request, image })
+    }).catch(error => {
+      if (!signal.aborted) setLayer({ request, error: String(error) })
+    })
+    return () => controller.abort()
+  }, [request, source])
+  // Never paint the previous frame while the next lookup is in flight.
+  return layer?.request === request ? layer : null
+}
+
+function LayerStatus({ name, layer }: { name: string; layer: Layer | null }) {
+  return (
+    <span title={layer?.error}>
+      {name} · {layer?.image ? layer.image.time.replace('T', ' ') + ' UTC'
+        : layer?.error ? 'Unavailable' : 'Loading…'}
+    </span>
+  )
+}
+
+const size = 700
+const skyLimit = 6000
 
 function jetColor(t: number): string {
   // Clamp t to [0, 1]
@@ -19,11 +54,18 @@ function jetColor(t: number): string {
 }
 
 export function ContourPanel({
+  api,
+  selectedFile,
   data,
   params,
   drawSun,
 }: ContourPanelProps) {
-  const svgRef = useRef<SVGSVGElement | null>(null)
+  const overlay = useRef<SVGGElement | null>(null)
+  const [loadContext, setLoadContext] = useState(false)
+  const request = useMemo(() => loadContext && selectedFile ? { api, file: selectedFile } : null,
+    [api, selectedFile, loadContext])
+  const aia = useLayer(request, 'aia304')
+  const c2 = useLayer(request, 'lasco-c2')
 
   const selectedContours = useMemo(() => {
     const { px0, py0, px1, py1 } = params
@@ -59,41 +101,23 @@ export function ContourPanel({
   }, [data, params])
 
   useEffect(() => {
-    const svgEl = svgRef.current
+    const svgEl = overlay.current
     if (!svgEl) return
 
     const svg = d3.select(svgEl)
     svg.selectAll('*').remove()
-
-    const rect = svgEl.getBoundingClientRect()
-    const width = rect.width || 400
-    const height = rect.height || 400
-    const size = Math.min(width, height)
-    svg.attr('viewBox', `0 0 ${size} ${size}`)
-
-    if (selectedContours.length === 0) {
-      const text = svg
-        .append('text')
-        .attr('x', width / 2)
-        .attr('y', height / 2)
-        .attr('text-anchor', 'middle')
-        .attr('fill', '#6b7280')
-        .attr('font-size', 14)
-      text.text('No contours at this range')
-      return
-    }
 
     // Both axes use the same pixel span (size - 50) so the sky aspect ratio
     // is 1:1. Unequal spans stretch the image and turn circles (e.g. the
     // solar disk below) into ellipses.
     const xScale = d3
       .scaleLinear()
-      .domain([-6000, 6000])
+      .domain([-skyLimit, skyLimit])
       .range([40, size - 10])
 
     const yScale = d3
       .scaleLinear()
-      .domain([-6000, 6000])
+      .domain([-skyLimit, skyLimit])
       .range([size - 40, 10])
 
     // Build a jet-like colormap over channel indices.
@@ -170,12 +194,42 @@ export function ContourPanel({
 
   return (
     <div className="panel">
-      <div className="panel-title">Contour</div>
+      <div className="controls-header">
+        <div className="panel-title">Contour</div>
+        <label className="context-toggle" title="Fetch nearest AIA 304 Å and LASCO C2 images from Helioviewer">
+          <input type="checkbox" className="control-checkbox" checked={loadContext}
+            onChange={event => setLoadContext(event.target.checked)} />
+          Load context
+        </label>
+      </div>
       <div className="contour-svg-wrapper">
         <div className="contour-svg-inner">
-          <svg ref={svgRef} className="contour-svg" />
+          <svg viewBox={`0 0 ${size} ${size}`} className="contour-svg">
+            {request && (
+              <svg className="solar-context" x={40} y={10} width={size - 50} height={size - 50}
+                viewBox={`${-skyLimit} ${-skyLimit} ${2 * skyLimit} ${2 * skyLimit}`} overflow="hidden">
+                <rect x={-skyLimit} y={-skyLimit} width={2 * skyLimit} height={2 * skyLimit} fill="#030508" />
+                {[c2?.image, aia?.image].map((image, i) => image && (
+                  <image key={i} href={image.image} x={image.left} y={-image.top}
+                    width={image.width} height={image.height} preserveAspectRatio="none"
+                    opacity={i === 0 ? 0.65 : 1} />
+                ))}
+              </svg>
+            )}
+            <g ref={overlay} />
+            {!selectedContours.length && (
+              <text x={size / 2} y={request ? size - 15 : size / 2} textAnchor="middle"
+                fill="#94a3b8" fontSize={14}>No contours at this range</text>
+            )}
+          </svg>
         </div>
       </div>
+      {request && (
+        <div className="context-status" role="status">
+          <LayerStatus name="AIA 304 Å" layer={aia} />
+          <LayerStatus name="LASCO C2" layer={c2} />
+        </div>
+      )}
     </div>
   )
 }
