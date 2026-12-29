@@ -40,8 +40,14 @@ function LayerStatus({ name, layer }: { name: string; layer: Layer | null }) {
   )
 }
 
-const size = 700
-const skyLimit = 6000
+const skyLimit = 6000 // arcsec on either side of the solar center at 1×
+const minZoom = 0.5
+const maxZoom = 16
+const skyBounds = `${-skyLimit} ${-skyLimit} ${2 * skyLimit} ${2 * skyLimit}`
+const contourLine = d3.line<{ x: number; y: number }>()
+  .x(p => p.x)
+  .y(p => -p.y)
+  .curve(d3.curveCatmullRom.alpha(0.5))
 
 function jetColor(t: number): string {
   // Clamp t to [0, 1]
@@ -60,7 +66,30 @@ export function ContourPanel({
   params,
   drawSun,
 }: ContourPanelProps) {
-  const overlay = useRef<SVGGElement | null>(null)
+  const viewport = useRef<SVGSVGElement | null>(null)
+  const [view, setView] = useState(d3.zoomIdentity)
+  const zoom = useMemo(() => {
+    const edge = skyLimit / minZoom
+    return d3.zoom<SVGSVGElement, unknown>()
+      .extent([[-skyLimit, -skyLimit], [skyLimit, skyLimit]])
+      .translateExtent([[-edge, -edge], [edge, edge]])
+      .scaleExtent([minZoom, maxZoom])
+      .on('zoom', (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => setView(event.transform))
+  }, [])
+
+  useEffect(() => {
+    if (!viewport.current) return
+    const plot = d3.select(viewport.current).call(zoom)
+    return () => { plot.on('.zoom', null) }
+  }, [zoom])
+
+  function changeZoom(factor: number) {
+    if (!viewport.current) return
+    const plot = d3.select(viewport.current)
+    if (factor === 1) plot.call(zoom.transform, d3.zoomIdentity)
+    else plot.call(zoom.scaleBy, factor)
+  }
+
   const [loadContext, setLoadContext] = useState(false)
   const request = useMemo(() => loadContext && selectedFile ? { api, file: selectedFile } : null,
     [api, selectedFile, loadContext])
@@ -70,14 +99,10 @@ export function ContourPanel({
   const selectedContours = useMemo(() => {
     const { px0, py0, px1, py1 } = params
 
-    const items: {
-      channelIndex: number
-      points: { x: number; y: number }[]
-    }[] = []
-
-    for (const ch of data.channels) {
-      const contoursForChannel = data.contours.filter((c) => c.channelId === ch.id)
-
+    const byChannel = d3.group(data.contours, contour => contour.channelId)
+    const channels = data.channels.filter(ch => byChannel.has(ch.id)).sort((a, b) => a.index - b.index)
+    return channels.flatMap((ch, i) => {
+      const color = jetColor(channels.length === 1 ? 0.5 : i / (channels.length - 1))
       const invF2 = 1 / (ch.freqHz * ch.freqHz)
       // px0/py0 are the fitted apparent-Sun offsets, same convention as
       // lwasolarutl.refraction_corr. Subtract them so the contours move
@@ -85,143 +110,63 @@ export function ContourPanel({
       const xOffset = px0 * invF2 + px1
       const yOffset = py0 * invF2 + py1
 
-      for (const contour of contoursForChannel) {
-        const shiftedPoints = contour.points.map((p) => ({
-          x: p.x - xOffset,
-          y: p.y - yOffset,
-        }))
-        items.push({
-          channelIndex: ch.index,
-          points: shiftedPoints,
-        })
-      }
-    }
-
-    return items
-  }, [data, params])
-
-  useEffect(() => {
-    const svgEl = overlay.current
-    if (!svgEl) return
-
-    const svg = d3.select(svgEl)
-    svg.selectAll('*').remove()
-
-    // Both axes use the same pixel span (size - 50) so the sky aspect ratio
-    // is 1:1. Unequal spans stretch the image and turn circles (e.g. the
-    // solar disk below) into ellipses.
-    const xScale = d3
-      .scaleLinear()
-      .domain([-skyLimit, skyLimit])
-      .range([40, size - 10])
-
-    const yScale = d3
-      .scaleLinear()
-      .domain([-skyLimit, skyLimit])
-      .range([size - 40, 10])
-
-    // Build a jet-like colormap over channel indices.
-    const uniqueChannels = Array.from(new Set(selectedContours.map((c) => c.channelIndex))).sort(
-      (a, b) => a - b,
-    )
-    const nChan = uniqueChannels.length || 1
-    const channelToColor = new Map<number, string>()
-    uniqueChannels.forEach((chIdx, i) => {
-      const t = nChan === 1 ? 0.5 : i / (nChan - 1)
-      channelToColor.set(chIdx, jetColor(t))
+      return byChannel.get(ch.id)!.map((contour, j) => {
+        const points = contour.points.map(p => ({ x: p.x - xOffset, y: p.y - yOffset }))
+        return <path key={`${ch.id}-${j}`} data-channel={ch.index}
+          d={contourLine(points) ?? ''} stroke={color} />
+      })
     })
-
-    const line = d3
-      .line<{ x: number; y: number }>()
-      .x((p) => xScale(p.x))
-      .y((p) => yScale(p.y))
-      .curve(d3.curveCatmullRom.alpha(0.5))
-
-    svg
-      .append('rect')
-      .attr('x', 40)
-      .attr('y', 10)
-      .attr('width', size - 50)
-      .attr('height', size - 50)
-      .attr('fill', 'none')
-      .attr('stroke', '#1f2937')
-      .attr('stroke-width', 1)
-
-    const g = svg.append('g')
-
-    g.selectAll('path')
-      .data(selectedContours)
-      .enter()
-      .append('path')
-      .attr('data-channel', (d) => d.channelIndex)
-      .attr('d', (d) => line(d.points) ?? '')
-      .attr('fill', 'none')
-      .attr('stroke', (d) => channelToColor.get(d.channelIndex) ?? '#22d3ee')
-      .attr('stroke-width', 1.2)
-      .attr('opacity', 0.9)
-
-    // Solar references stay in sky coordinates as the contours move.
-    if (drawSun) {
-      const sunGroup = svg.append('g').attr('class', 'solar-guides').attr('pointer-events', 'none')
-      const cx = xScale(0)
-      const cy = yScale(0)
-      const r = Math.abs(xScale(data.solarRadiusArcsec ?? 960) - cx)
-      const [left, right] = xScale.range()
-      const [bottom, top] = yScale.range()
-      for (const [x1, y1, x2, y2] of [
-        [cx, bottom, cx, top],
-        [left, cy, right, cy],
-      ]) {
-        sunGroup.append('line')
-          .attr('x1', x1).attr('y1', y1)
-          .attr('x2', x2).attr('y2', y2)
-          .attr('stroke', '#e2e8f0')
-          .attr('stroke-opacity', 0.65)
-          .attr('stroke-width', 1)
-      }
-      sunGroup
-        .append('circle')
-        .attr('cx', cx)
-        .attr('cy', cy)
-        .attr('r', r)
-        .attr('fill', 'none')
-        .attr('stroke', '#ffffff')
-        .attr('stroke-width', 1.6)
-        .attr('stroke-linecap', 'round')
-        .attr('stroke-dasharray', '0.1,4')
-    }
-  }, [selectedContours, drawSun, data.solarRadiusArcsec])
+  }, [data, params])
 
   return (
     <div className="panel">
-      <div className="controls-header">
+      <div className="controls-header contour-heading">
         <div className="panel-title">Contour</div>
         <label className="context-toggle" title="Fetch nearest AIA 304 Å and LASCO C2 images from Helioviewer">
           <input type="checkbox" className="control-checkbox" checked={loadContext}
             onChange={event => setLoadContext(event.target.checked)} />
           Load context
         </label>
+        <div className="zoom-controls" role="group" aria-label="Contour zoom">
+          <button type="button" aria-label="Zoom out contour" title="Zoom out"
+            disabled={view.k <= minZoom} onClick={() => changeZoom(0.5)}>−</button>
+          <span>{Number(view.k.toFixed(2))}×</span>
+          <button type="button" aria-label="Zoom in contour" title="Zoom in"
+            disabled={view.k >= maxZoom} onClick={() => changeZoom(2)}>+</button>
+          <button type="button" aria-label="Reset contour view" title="Return to 1× and center the Sun"
+            disabled={view.k === 1 && view.x === 0 && view.y === 0}
+            onClick={() => changeZoom(1)}>Reset</button>
+        </div>
       </div>
       <div className="contour-svg-wrapper">
         <div className="contour-svg-inner">
-          <svg viewBox={`0 0 ${size} ${size}`} className="contour-svg">
-            {request && (
-              <svg className="solar-context" x={40} y={10} width={size - 50} height={size - 50}
-                viewBox={`${-skyLimit} ${-skyLimit} ${2 * skyLimit} ${2 * skyLimit}`} overflow="hidden">
-                <rect x={-skyLimit} y={-skyLimit} width={2 * skyLimit} height={2 * skyLimit} fill="#030508" />
-                {[c2?.image, aia?.image].map((image, i) => image && (
-                  <image key={i} href={image.image} x={image.left} y={-image.top}
-                    width={image.width} height={image.height} preserveAspectRatio="none"
-                    opacity={i === 0 ? 0.65 : 1} />
-                ))}
-              </svg>
-            )}
-            <g ref={overlay} />
-            {!selectedContours.length && (
-              <text x={size / 2} y={request ? size - 15 : size / 2} textAnchor="middle"
-                fill="#94a3b8" fontSize={14}>No contours at this range</text>
-            )}
+          {/* All layers use one helioprojective coordinate system, with solar north up. */}
+          <svg ref={viewport} className="contour-svg" viewBox={skyBounds} overflow="hidden">
+            <title>Scroll to zoom at the pointer · Drag to pan</title>
+            <g transform={view.toString()}>
+              {request && (
+                <g className="solar-context">
+                  {[c2?.image, aia?.image].map((image, i) => image && (
+                    <image key={i} href={image.image} x={image.left} y={-image.top}
+                      width={image.width} height={image.height} preserveAspectRatio="none"
+                      opacity={i === 0 ? 0.65 : 1} />
+                  ))}
+                </g>
+              )}
+              <g fill="none" strokeWidth={1.2} strokeOpacity={0.9}>
+                {selectedContours}
+              </g>
+              {drawSun && (
+                <g className="solar-guides" pointerEvents="none" stroke="#e2e8f0">
+                  <line x1={0} x2={0} y1={view.invertY(-skyLimit)} y2={view.invertY(skyLimit)} strokeOpacity={0.65} />
+                  <line y1={0} y2={0} x1={view.invertX(-skyLimit)} x2={view.invertX(skyLimit)} strokeOpacity={0.65} />
+                  <circle cx={0} cy={0} r={data.solarRadiusArcsec ?? 960} stroke="#fff"
+                    fill="none" strokeWidth={1.6} strokeLinecap="round" strokeDasharray="0.1,4" />
+                </g>
+              )}
+            </g>
           </svg>
+          {!selectedContours.length && <div className="contour-empty">No contours at this range</div>}
         </div>
       </div>
       {request && (

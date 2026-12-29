@@ -62,15 +62,53 @@
 }
 
 .contour-svg-inner {
+  position: relative;
   width: 100%;
   max-width: 100%;
   aspect-ratio: 1 / 1;
 }
 
+.contour-heading {
+  flex-wrap: wrap;
+}
+
+.contour-heading .panel-title {
+  margin-right: auto;
+}
+
 .contour-svg {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.contour-svg:active {
+  cursor: grabbing;
+}
+
+.contour-svg:has(.solar-context) {
+  background: #030508;
+}
+
+.contour-svg :is(path, line, circle) {
+  vector-effect: non-scaling-stroke;
+}
+
+.contour-empty {
+  position: absolute;
+  bottom: 0.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  color: #cbd5e1;
+  background: #030508cc;
+  padding: 0.25rem 0.5rem;
+  border-radius: 4px;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  pointer-events: none;
 }
 
 .context-toggle,
@@ -550,7 +588,7 @@
   margin: 0;
 }
 
-.timeline-controls {
+.zoom-controls {
   display: flex;
   align-items: center;
   gap: 0.35rem;
@@ -558,13 +596,13 @@
   color: #cbd5e1;
 }
 
-.timeline-controls span {
+.zoom-controls span {
   min-width: 2.6rem;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
-.timeline-controls button {
+.zoom-controls button {
   min-width: 1.85rem;
   height: 1.8rem;
   padding: 0 0.5rem;
@@ -574,11 +612,11 @@
   border-radius: 0.35rem;
 }
 
-.timeline-controls button:hover:enabled {
+.zoom-controls button:hover:enabled {
   border-color: #22d3ee;
 }
 
-.timeline-controls button:disabled {
+.zoom-controls button:disabled {
   opacity: 0.5;
   cursor: default;
 }

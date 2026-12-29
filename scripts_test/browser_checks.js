@@ -108,6 +108,20 @@ async page => {
     const context = tab.locator('.solar-context image')
     await context.first().waitFor()
     check(await context.count() === 1, 'AIA waited for slow C2')
+    const sky = tab.locator('.contour-svg')
+    const zoomIn = tab.getByRole('button', { name: 'Zoom in contour' })
+    const zoomOut = tab.getByRole('button', { name: 'Zoom out contour' })
+    const resetView = tab.getByRole('button', { name: 'Reset contour view' })
+    const skyScale = async () => sky.evaluate(svg => {
+      const layers = [...svg.querySelectorAll('path, .solar-context image, .solar-guides circle')]
+      const [first, ...others] = layers.map(el => el.getCTM())
+      if (!others.every(m => m.a === first.a && m.d === first.d && m.e === first.e && m.f === first.f)) {
+        throw Error('The sky layers are no longer registered')
+      }
+      return first.a / svg.getCTM().a
+    })
+    await zoomIn.click()
+    check(await skyScale() === 2, 'Contour zoom did not magnify the sky layers')
     const started = tab.waitForRequest('**/api/auto-fit')
     await tab.getByRole('button', { name: 'Auto', exact: true }).click()
     await started
@@ -124,6 +138,27 @@ async page => {
     const status = tab.locator('.context-status')
     check((await status.innerText()).split('18:38:06.1000001').length === 3,
       'Wrong or stale context timestamp')
+    check(await skyScale() === 2, 'Changing frames lost the sky zoom')
+    await sky.scrollIntoViewIfNeeded()
+    const skyBox = await sky.boundingBox()
+    const midX = skyBox.x + skyBox.width / 2
+    const midY = skyBox.y + skyBox.height / 2
+    await tab.mouse.move(midX, midY)
+    await tab.mouse.down()
+    await tab.mouse.move(midX + 30, midY - 20, { steps: 5 })
+    await tab.mouse.up()
+    const offset = await guides.locator('circle').boundingBox()
+    check(Math.abs(offset.x + offset.width / 2 - midX - 30) < 1 && await skyScale() === 2,
+      'Dragging did not pan the linked sky layers')
+    await zoomOut.click()
+    await zoomOut.click()
+    check(await skyScale() === 0.5 && await zoomOut.isDisabled(), 'Cannot zoom out beyond the default field')
+    await resetView.click()
+    check(await skyScale() === 1 && await resetView.isDisabled(), 'Plot reset failed')
+    check(contextRequests.length === 4, 'Spatial zoom refetched context')
+    check(await tab.locator('.timeline-block').count() === 3
+      && await tab.getByLabel('Data file', { exact: true }).inputValue() === files[1].name,
+      'Spatial zoom changed the timeline or selected frame')
     await tab.getByTitle('Next file').click()
     await status.getByText(/Unavailable/).waitFor()
     await context.first().waitFor()
@@ -175,7 +210,7 @@ async page => {
       'Single observation not centered after folder switch')
     check(await committed.count() === 0 && Number(await px.inputValue()) === 0,
       'An unrelated observing date was plotted or used for interpolation')
-    return 'Channels, guides, fractional and mixed dates, interpolation, timeline navigation, zoom and pan passed'
+    return 'Channels, solar guides, context registration, interpolation, dates, plot and timeline zoom and pan passed'
   } finally {
     release()
     await tab.close()

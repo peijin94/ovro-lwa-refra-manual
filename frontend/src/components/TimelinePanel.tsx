@@ -85,7 +85,7 @@ export function TimelinePanel({
       <div className="timeline-heading">
         <div className="panel-title">Timeline</div>
         {full > 0 && (
-          <div className="timeline-controls">
+          <div className="timeline-controls zoom-controls">
             {offscreen && <button type="button" onClick={() =>
               onViewChange(timeWindow(timeline, selected.t - span / 2, span))}>Locate frame</button>}
             <button type="button" aria-label="Zoom out" title="Zoom out" disabled={!travel}
